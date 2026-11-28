@@ -20,14 +20,14 @@ function sprite({ detail = 0, zoom = 3, mirror = false, mounted = false, elapsed
   let grid;
   const frame = mounted ? HERO_MODEL_FRAMES.mounted : HERO_MODEL_FRAMES.foot;
   emitPureAscii3DSprite({ renderer: record.renderer, toScreenX: x => x * zoom, toScreenY: y => y * zoom,
-    cols: frame.cols, rows: frame.rows, worldSpan: frame.span, enableMultiSize: true,
+    cols: frame.cols, rows: frame.rows, worldSpan: frame.span, samplingSpan: frame.samplingSpan, enableMultiSize: true,
     surfaceDetail: detail, isReflection: mirror, elapsed,
     buildModel(buffer) {
       beforeBuild?.(buffer);
       buildHeroKnight3D(buffer, { ...foot, isMounted: mounted, showMountBody: mounted, elapsed, ...pose });
       afterBuild?.(buffer);
       grid = { cols: buffer.cols, rows: buffer.rows, stepX: buffer.stepX, stepY: buffer.stepY,
-        span: frame.span, originX: buffer.originX, originY: buffer.originY,
+        span: frame.span, spanX: buffer.worldSpanX, spanY: buffer.worldSpanY, originX: buffer.originX, originY: buffer.originY,
         occupied: Array.from(buffer.depth.subarray(0, buffer.len), depth => depth < 1e8),
         baked: buffer.bakeStaticCells() };
     }
@@ -73,7 +73,11 @@ test('fine raster budget follows screen LOD and detail never changes default spr
   assert.deepEqual([over.cols, over.rows, over.lit.length], [max.cols, max.rows, max.lit.length]);
   const normal = sprite(), invalid = sprite({ detail: NaN });
   assert.deepEqual([invalid.cols, invalid.rows, invalid.lit.length], [normal.cols, normal.rows, normal.lit.length]);
-  assert.deepEqual([normal.cols, normal.rows], [Math.round(92 * 1.8), Math.round(82 * 1.18)]);
+  const frame = HERO_MODEL_FRAMES.foot;
+  assert.equal(normal.stepX, frame.samplingSpan / Math.round(frame.cols * 1.8));
+  assert.equal(normal.stepY, frame.samplingSpan / Math.round(frame.rows * 1.18));
+  assert.ok(normal.cols >= Math.round(frame.cols * 1.8) && normal.rows >= Math.round(frame.rows * 1.18),
+    'raised-blade padding must retain every original body sampling ray');
   const rider = sprite({ mounted: true, detail: 1 });
   assert.ok(rider.cols * rider.rows < 25000 && rider.lit.length < 3500, 'mounted detail is not bounded');
 });
@@ -98,8 +102,10 @@ test('coarse detail preserves real visible blade hits through all foot and mount
     const pose = { headingYaw: rotation * Math.PI / 12 };
     const sample = sprite({ detail: 1, zoom: 1.38, mounted, pose });
     const options = { ...foot, isMounted: mounted, showMountBody: mounted, ...pose };
-    const reference = new Ascii3DBuffer(sample.cols * 8, sample.rows * 8, sample.span, sample.span);
-    const centreSamples = new Ascii3DBuffer(sample.cols, sample.rows, sample.span, sample.span);
+    const reference = new Ascii3DBuffer(sample.cols * 8, sample.rows * 8, sample.spanX, sample.spanY);
+    const centreSamples = new Ascii3DBuffer(sample.cols, sample.rows, sample.spanX, sample.spanY);
+    reference.originX = centreSamples.originX = sample.originX;
+    reference.originY = centreSamples.originY = sample.originY;
     buildHeroKnight3D(reference, options);
     buildHeroKnight3D(centreSamples, options);
     const visibleBlade = reference.bakeStaticCells().cells.filter(isBlade);

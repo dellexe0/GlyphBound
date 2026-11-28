@@ -159,7 +159,9 @@ const I18N = {
     btnMenu: 'Меню',
     sQ: 'Q Фляга',
     s1: '1 Удар',
-    s2: '2 Парир',
+    s2: '2 Парирование',
+    parryDesc: 'Парирование мечом: оглушение, защита и очищение кровотечения',
+    guardName: 'ЗАЩИТА',
     s3: '3 Рана',
     s4: '4 Ярость',
     sDash: '5 Рывок',
@@ -206,7 +208,9 @@ const I18N = {
     btnMenu: 'Menu',
     sQ: 'Q Flask',
     s1: '1 Cleave',
-    s2: '2 Parry',
+    s2: '2 Sword parry',
+    parryDesc: 'Sword parry: stun, guard and bleed cleanse',
+    guardName: 'GUARD',
     s3: '3 Rend',
     s4: '4 Blood',
     sDash: '5 Dash',
@@ -332,6 +336,7 @@ function updateMobileControlsVisibility() {
 }
 
 function applyLocalization() {
+  if (engine) engine.language = currentLang;
   const t = I18N[currentLang] || I18N.ru;
   document.title = t.documentTitle;
   menuTitleEl.textContent = t.menuTitle;
@@ -389,7 +394,10 @@ function applyLocalization() {
   document.querySelectorAll('.skill-slot').forEach((el) => {
     const sk = el.dataset.skill;
     if (skillMap[sk]) el.textContent = skillMap[sk];
+    if (sk === '2') el.title = t.parryDesc;
   });
+  const parryButton = document.querySelector('#touch-actions [data-tact="parry"]');
+  if (parryButton) { parryButton.textContent = currentLang === 'ru' ? 'ПАРИР' : 'PARRY'; parryButton.title = t.parryDesc; }
 }
 
 function openStartMenu() {
@@ -437,6 +445,7 @@ function generateRealm(seed = Math.floor(Math.random() * 900000) + 100000, arch 
   worldMap = new WorldSketchMap(seed);
   worldMap.renderMinimap(minimapBgCanvas.getContext('2d'), minimapBgCanvas.width, minimapBgCanvas.height);
   engine = new WorldEngine(worldMap, arch || (engine ? engine.build.archetypeId : 'knight'));
+  engine.language = currentLang;
   engine.setWeatherMode(selectedWeather);
   engine.quality = qualityMode === 'auto' ? perf.level : qualityMode;
   if (menuSeedInput) menuSeedInput.value = String(seed);
@@ -481,6 +490,7 @@ function handleInteract() {
     return;
   }
   if (!near) return;
+  if (['loot', 'grave', 'chest', 'lore'].includes(near.type)) engine.triggerLootAnimation();
   if (engine.coopGuest && near.type === 'loot') { coop.command({ kind: 'take', item: near.target.item.id }); return; }
   if (engine.coopGuest && near.type === 'chest') { coop.command({ kind: 'chest', index: engine.chests.indexOf(near.target) }); return; }
   if (engine.coopGuest && near.type === 'lore') { coop.command({ kind: 'lore', index: engine.loreTomes.indexOf(near.target) }); openDialogue(near.target.title, near.target.pages); return; }
@@ -520,6 +530,7 @@ function handleInteract() {
     pushLog(`Opened Chest: +${near.target.gold}g, +${near.target.xp} XP`);
     if (engine.grantXp(near.target.xp)) showToast(`LEVEL UP! LV.${engine.build.level} (+1 PASSIVE POINT)`);
   } else if (near.type === 'campfire') {
+    engine.triggerRestAnimation();
     engine.hp = engine.build.computed.maxHp;
     engine.stamina = engine.build.computed.maxStamina;
     engine.flasks = engine.build.computed.maxFlasks || 3;
@@ -1244,7 +1255,7 @@ function saveProgress(announce = false) {
   return ok;
 }
 function switchWorld(next) {
-  engine = next; worldMap = next.worldMap; engine.quality = qualityMode === 'auto' ? perf.level : qualityMode;
+  engine = next; engine.language = currentLang; engine.resetHeroAnimation(); worldMap = next.worldMap; engine.quality = qualityMode === 'auto' ? perf.level : qualityMode;
   worldMap.renderMinimap(minimapBgCanvas.getContext('2d'), minimapBgCanvas.width, minimapBgCanvas.height);
   cam.x = engine.x; cam.y = engine.y - 34 - ((engine.z || 0) * LIFT_Z) / WORLD_TILT_Y;
   dialogueOpen = false; dialogueBoxEl.style.display = 'none'; resetGameplayInput(); refreshPanels();
@@ -1390,6 +1401,7 @@ function loop(now) {
       yaw: engine.yaw || 0,
       facing: engine.facing || 'right',
       mounted: engine.isMounted,
+      heroAnimation: engine.heroAnimator.state(),
       moving: engine.isMoving,
       slash: engine.slashTimer > 0 ? 1 - engine.slashTimer / engine.slashDuration : 0,
       swordFx: engine.build.computed.swordFx,
@@ -1428,7 +1440,7 @@ function loop(now) {
     const archName = ARCHETYPES[b.archetypeId].name.toUpperCase();
     const mTag = engine.inWater ? 'WADING' : engine.isMounted ? 'MOUNTED' : 'FOOT';
     const cbtTag = engine.combatTimer > 0 ? 'COMBAT' : 'REST';
-    const shStr = engine.guardShield > 0 ? ` +${Math.round(engine.guardShield)}` : '';
+    const shStr = engine.guardShield > 0 ? ` +${Math.round(engine.guardShield)} ${I18N[currentLang].guardName}` : '';
     const wndStr = engine.playerBleedTimer > 0 ? ' [BLEED!]' : engine.hp / c.maxHp < 0.3 ? ' [CRIT HP!]' : '';
     hudTitleEl.textContent = `LV.${b.level} ${archName} · ${mTag}/${cbtTag}`;
     hudHpEl.textContent = `HP      ${makeBar(engine.hp, c.maxHp)} ${String(Math.round(engine.hp)).padStart(3)}/${c.maxHp}${shStr}${wndStr}`;

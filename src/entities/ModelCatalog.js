@@ -30,9 +30,9 @@ export const BOSS_MODEL_FRAMES = Object.freeze({
 const DEFAULT_FRAME = Object.freeze({ span: 78, cols: 52, rows: 58, tagZ: 44 });
 
 export const HERO_MODEL_FRAMES = Object.freeze({
-  foot: Object.freeze({ span: 80, cols: 92, rows: 82, tagZ: 54 }),
+  foot: Object.freeze({ span: 94, samplingSpan: 80, cols: 92, rows: 82, tagZ: 54 }),
   horse: Object.freeze({ span: 102, cols: 112, rows: 90, tagZ: 62 }),
-  mounted: Object.freeze({ span: 108, cols: 120, rows: 96, tagZ: 72 })
+  mounted: Object.freeze({ span: 112, samplingSpan: 108, cols: 120, rows: 96, tagZ: 72 })
 });
 
 export function getHeroModelFrame({ isMounted = false, showMountBody = isMounted } = {}) {

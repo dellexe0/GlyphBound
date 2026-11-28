@@ -372,33 +372,16 @@ export function drawHeroKnightStencil(
     ctx.closePath();
     ctx.fill();
 
-    // Off-Hand: Leather Reins & Detailed Heater Shield with Gold Cross
-    const shieldArmX = kx - px * 7.2 + ax * 3.0;
-    const shieldArmY = ky - 5.0 - py * 2.2 + ay * 2.0;
+    // Free off-hand holds the reins; the protagonist carries no shield.
+    const reinHandX = kx - px * 7.2 + ax * 3.0;
+    const reinHandY = ky - 5.0 - py * 2.2 + ay * 2.0;
     if (reinsPt) {
       ctx.strokeStyle = '#78350f';
       ctx.lineWidth = 1.0;
       ctx.beginPath();
-      ctx.moveTo(shieldArmX, shieldArmY);
-      ctx.quadraticCurveTo((shieldArmX + reinsPt.x) * 0.5, Math.max(shieldArmY, reinsPt.y) + 3, reinsPt.x, reinsPt.y);
+      ctx.moveTo(reinHandX, reinHandY);
+      ctx.quadraticCurveTo((reinHandX + reinsPt.x) * 0.5, Math.max(reinHandY, reinsPt.y) + 3, reinsPt.x, reinsPt.y);
       ctx.stroke();
-    }
-
-    if (sinA > -0.82) {
-      ctx.fillStyle = matHex;
-      ctx.beginPath();
-      ctx.moveTo(shieldArmX - 3.6, shieldArmY - 5.5);
-      ctx.lineTo(shieldArmX + 3.6, shieldArmY - 5.5);
-      ctx.lineTo(shieldArmX + 3.2, shieldArmY + 2.8);
-      ctx.lineTo(shieldArmX, shieldArmY + 6.8);
-      ctx.lineTo(shieldArmX - 3.2, shieldArmY + 2.8);
-      ctx.closePath();
-      ctx.fill();
-      ctx.strokeStyle = matTrim;
-      ctx.lineWidth = 1.2;
-      ctx.stroke();
-      ctx.fillStyle = '#ffd43b';
-      ctx.fillRect(shieldArmX - 0.9, shieldArmY - 3.4, 1.8, 6.8);
     }
 
     // Main Sword Arm & Serrated Faceted Greatsword

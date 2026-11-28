@@ -181,6 +181,10 @@ export class Ascii3DBuffer {
     this.originX = -worldSpanX * 0.5;
     // Upright objects extend upward (-Z*lift); mirrored reflections hang downward (+Z*lift)
     this.originY = mirrorZ ? -worldSpanY * 0.24 : -worldSpanY * 0.72;
+    // Padded actor frames retain the original water-wave phase and fade.
+    // Ordinary buffers use exactly their existing row coordinates.
+    this.reflectionRowOffset = 0;
+    this.reflectionRowCount = rows;
     this.yaw = 0;
 
     this.depth.fill(1e9, 0, len);
@@ -714,14 +718,17 @@ export class Ascii3DBuffer {
     const projectedZ = isRefl ? -anchorZ * .86 : anchorZ;
     const zLiftAnchor = projectedZ * LIFT_Z;
     const edgeThresh = Math.max(this.stepX, this.stepY) * 1.85;
+    const reflectionRowOffset = this.reflectionRowOffset;
+    const reflectionRowCount = this.reflectionRowCount;
 
     if (!isRefl) drawSurfaceMask(surfaceRuns(this), renderer, toScreenX, toScreenY, anchorX, anchorY, anchorZ, worldTiltY, Math.min(1, alphaMult + .025));
 
     for (let py = 0; py < rows; py++) {
       const ly = this.originY + (py + 0.5) * this.stepY;
-      const fadeRefl = isRefl ? clamp(1.04 - (py / rows) * 0.35, 0.45, 1.0) : 1.0;
+      const reflectionRow = py - reflectionRowOffset;
+      const fadeRefl = isRefl ? clamp(1.04 - (reflectionRow / reflectionRowCount) * 0.35, 0.45, 1.0) : 1.0;
       const waveScreenX = isRefl
-        ? Math.sin(py * 0.44 + elapsed * 4.4 + anchorY * 0.05) * (1.5 + (py / rows) * 2.0)
+        ? Math.sin(reflectionRow * 0.44 + elapsed * 4.4 + anchorY * 0.05) * (1.5 + (reflectionRow / reflectionRowCount) * 2.0)
         : 0;
       const rowOff = py * cols;
 
@@ -1141,7 +1148,8 @@ export class Ascii3DBuffer {
         });
       }
     }
-    return { rows, isRefl, cells, stepX: this.stepX, stepY: this.stepY, maskRuns: surfaceRuns(this) };
+    return { rows, isRefl, cells, stepX: this.stepX, stepY: this.stepY, maskRuns: surfaceRuns(this),
+      reflectionRowOffset: this.reflectionRowOffset, reflectionRowCount: this.reflectionRowCount };
   }
 }
 
@@ -1173,6 +1181,8 @@ export function flushBakedStaticCells(
       actorGlyph ? renderer.drawGlyph(x,y,size,ch,r,g,b,a,additive,actorGlyph) : renderer.drawGlyph(x,y,size,ch,r,g,b,a,additive);
   const projectedZ = isRefl ? -anchorZ * .86 : anchorZ;
   const zLiftAnchor = projectedZ * LIFT_Z;
+  const reflectionRowOffset = baked.reflectionRowOffset ?? 0;
+  const reflectionRowCount = baked.reflectionRowCount ?? rows;
   if (!isRefl && baked.maskRuns) drawSurfaceMask(baked.maskRuns, renderer, toScreenX, toScreenY, anchorX, anchorY, anchorZ, worldTiltY, Math.min(1, alphaMult + .025));
 
   for (let i = 0; i < cells.length; i++) {
@@ -1195,9 +1205,10 @@ export function flushBakedStaticCells(
       }
     }
 
-    const fadeRefl = isRefl ? clamp(1.04 - (c.py / rows) * 0.35, 0.45, 1.0) : 1.0;
+    const reflectionRow = c.py - reflectionRowOffset;
+    const fadeRefl = isRefl ? clamp(1.04 - (reflectionRow / reflectionRowCount) * 0.35, 0.45, 1.0) : 1.0;
     const waveScreenX = isRefl
-      ? Math.sin(c.py * 0.44 + elapsed * 4.4 + anchorY * 0.05) * (1.5 + (c.py / rows) * 2.0)
+      ? Math.sin(reflectionRow * 0.44 + elapsed * 4.4 + anchorY * 0.05) * (1.5 + (reflectionRow / reflectionRowCount) * 2.0)
       : 0;
 
     const rOut = c.r + warmLight * 0.26 + (c.isSil && rimColor && !isRefl ? rimColor[0] * 0.13 : 0);

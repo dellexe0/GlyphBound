@@ -56,7 +56,7 @@ export const ARCHETYPES = {
   warden: {
     id: 'warden',
     name: 'Iron Warden',
-    desc: 'Fortified shield mastery, deep armor scaling, and crushing parries.',
+    desc: 'Fortified sword guards, deep armor scaling, and crushing parries.',
     might: 12,
     agility: 8,
     fortitude: 17
@@ -93,7 +93,7 @@ export const PASSIVE_TREE = [
     row: 1,
     col: 1,
     req: ['iron_skin'],
-    desc: '+9% Block Chance, +0.5s Shield Bash Stun',
+    desc: '+9% Block Chance, +0.5s Sword Parry Stun',
     mods: { blockChance: 9, stunBonus: 0.5 }
   },
   {
@@ -231,7 +231,7 @@ export function createStarterGear() {
     offhand: {
       id: 'o_starter',
       slot: 'offhand',
-      name: 'Oakwood Heater Shield',
+      name: 'Swordsman’s Guard Bracer',
       rarity: 'common',
       rgb: [0.76, 0.8, 0.84],
       mods: { blockChance: 10, armor: 10 }
@@ -276,7 +276,7 @@ export function rollLootDrop(rng, itemLevel = 1, guaranteedRarity = null) {
     mods.maxHp = Math.round((16 + rng() * 16) * totalScale);
     name = `${rarity.label} ${bases[Math.floor(rng() * bases.length)]}`;
   } else if (slot === 'offhand') {
-    const bases = ['Kite Shield', 'Tower Bulwark', 'Spiked Targe', 'Parry Buckler'];
+    const bases = ['Sword Guard Bracer', 'Vanguard Vambrace', 'Spiked Gauntlet', 'Parrying Cuff'];
     mods.blockChance = Math.round((9 + rng() * 7) * rarity.mult);
     mods.armor = Math.round((12 + rng() * 8) * totalScale);
     name = `${rarity.label} ${bases[Math.floor(rng() * bases.length)]}`;

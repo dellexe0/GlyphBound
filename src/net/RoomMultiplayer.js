@@ -4,6 +4,14 @@
  */
 
 import { WORLD_SIZE } from '../world/WorldSketchMap.js';
+import { HERO_ANIMATIONS } from '../entities/HeroAnimation.js';
+
+export function sanitizeHeroAnimationState(state) {
+  if (!state || typeof state !== 'object' || Array.isArray(state) || typeof state.id !== 'string'
+    || !Object.hasOwn(HERO_ANIMATIONS, state.id) || !Number.isFinite(state.time) || !Number.isFinite(state.progress)) return null;
+  const duration = HERO_ANIMATIONS[state.id].duration;
+  return { id: state.id, time: Math.max(0, Math.min(duration, state.time)), progress: Math.max(0, Math.min(1, state.progress)) };
+}
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const coordinate = value => Number.isFinite(value) && Math.abs(value) <= WORLD_SIZE;
 const BROKERS = [
@@ -334,6 +342,9 @@ export class RoomMultiplayer {
       st.name = typeof incoming.name === 'string' ? incoming.name.slice(0, 32) : 'Knight';
       st.scene = incoming.scene === 'archive' ? 'archive' : 'surface';
       for (const key of ['yaw', 'z', 'slash', 'lv', 'hp']) if (st[key] !== undefined && !Number.isFinite(st[key])) delete st[key];
+      const animation = sanitizeHeroAnimationState(incoming.heroAnimation);
+      delete st.heroAnimation;
+      if (animation) st.heroAnimation = animation;
       if (typeof st.moving !== 'boolean') st.moving = false;
       if (typeof st.mounted !== 'boolean') st.mounted = false;
       const had = !!previous;
@@ -375,6 +386,9 @@ export class RoomMultiplayer {
     if (nowMs - this.lastSendTime >= 55) {
       this.lastSendTime = nowMs;
       const myPacket = { ...localState, id: this.myId, name: this.myName };
+      const animation = sanitizeHeroAnimationState(localState.heroAnimation);
+      delete myPacket.heroAnimation;
+      if (animation) myPacket.heroAnimation = animation;
       // BC and MQTT carry the same sequence: a slower transport cannot rewind
       // a newer position already delivered over the other channel.
       const stateMsg = { type: 'state', senderId: this.myId, seq: ++this._stateSeq, state: myPacket };

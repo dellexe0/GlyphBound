@@ -112,5 +112,8 @@ export function restoreGame(engine, save) {
   engine.lootDrops = Array.isArray(w.loot) ? w.loot.filter(d => inBounds(d) && validItem(d.item))
     .slice(0, 100).map(d => ({ x: d.x, y: d.y, item: d.item, age: finite(d.age, 0, 1e9, 0) })) : [];
   scaleWorldEnemies(engine, { force: true });
+  engine.vx = engine.vy = engine.currentSpeed = engine.dashTimer = 0;
+  engine.isGalloping = false;
+  engine.resetHeroAnimation?.();
   return true;
 }

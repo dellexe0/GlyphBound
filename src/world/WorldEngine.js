@@ -3,6 +3,7 @@ import { QUALITY } from '../engine/Performance.js';
 import { sampleGrassBend } from '../engine/TerrainField.js';
 import { CREATURE_CATALOG, getEntityModelFrame, getHeroModelFrame } from '../entities/ModelCatalog.js';
 import { VisualMotion } from '../engine/VisualMotion.js';
+import { HeroAnimator, HERO_ANIMATIONS, sampleHeroAnimation } from '../entities/HeroAnimation.js';
 import { drawBossEffect } from '../entities/BossTelegraphs.js';
 import { createAdventurer, updateAdventurers, damageAdventurer, canPatrolStand } from './PatrolSystem.js';
 import { generateEncounters, canRespawnEnemy } from './EncounterDirector.js';
@@ -140,6 +141,14 @@ export class WorldEngine {
     this.dashDirX = 1;
     this.dashDirY = 0;
     this.evadeIframeTimer = 0;
+
+    // Action time advances in simulation only; rendering and reflections share one sample.
+    this.heroAnimator = new HeroAnimator();
+    this.heroRestTimer = 0;
+    this._heroComboStep = 0;
+    this._heroComboTimer = 0;
+    this._heroAnimationAnchor = { x: this.x, y: this.y, mounted: this.isMounted };
+    this.heroAnimator.update(0, { mounted: this.isMounted, moving: false, speed: 0 });
 
     this.dashGhosts = [];
     this.swordArcs = [];
@@ -974,6 +983,44 @@ export class WorldEngine {
     return best;
   }
 
+  resetHeroAnimation() {
+    this.heroAnimator = new HeroAnimator();
+    this.heroRestTimer = this._heroComboStep = this._heroComboTimer = 0;
+    this.isMoving = false;
+    this.dashGhosts.length = 0;
+    this._heroAnimationAnchor = { x: this.x, y: this.y, mounted: this.isMounted };
+    this.heroAnimator.update(0, { mounted: this.isMounted, moving: false, speed: 0, combat: this.combatTimer > 0 });
+  }
+
+  _playHeroAction(id, priority = 60) {
+    this.heroRestTimer = 0;
+    return this.heroAnimator.play(id, { restart: true, priority });
+  }
+
+  triggerLootAnimation() {
+    return this._playHeroAction('loot', 30);
+  }
+
+  triggerRestAnimation() {
+    // Mounted resting is adapted by the sampler without changing mount/physics state.
+    this.heroRestTimer = 7;
+  }
+
+  _heroImpactDirection(source) {
+    const dx = (source?.x ?? this.x + this.dirX) - this.x;
+    const dy = (source?.y ?? this.y + this.dirY) - this.y;
+    const ahead = dx * Math.cos(this.yaw) + dy * Math.sin(this.yaw);
+    const side = -dx * Math.sin(this.yaw) + dy * Math.cos(this.yaw);
+    return { ahead, side, direction: Math.abs(ahead) >= Math.abs(side) ? (ahead >= 0 ? 'Front' : 'Back') : (side >= 0 ? 'Right' : 'Left') };
+  }
+
+  _heroParryClip(source) {
+    const { side, direction } = this._heroImpactDirection(source);
+    if (this.isMounted) return side < 0 ? 'mountedParryLeft' : 'mountedParryRight';
+    if (direction === 'Left' || direction === 'Right') return 'parry' + direction;
+    return ['wolf', 'grave_scarab', 'spider_boss'].includes(source?.kind) || direction === 'Back' ? 'parryLow' : 'parryHigh';
+  }
+
   toggleMount() {
     const navigation = this._horseNavigator ||= new HorseNavigator(this);
     if (this.isMounted) {
@@ -988,6 +1035,8 @@ export class WorldEngine {
       this.y = landing.y;
       this.z = this.worldMap.getWalkZ(this.x,this.y);
       this.vx = this.vy = this.currentSpeed = this.dashTimer = 0;
+      this._heroAnimationAnchor = { x: this.x, y: this.y, mounted: false };
+      this._playHeroAction('dismount', 80);
       return navigation.setState('idle','Ты спешился. F — сесть в седло, G — позвать жеребца.');
     }
     const horse = { x:this.horseX,y:this.horseY };
@@ -1001,6 +1050,8 @@ export class WorldEngine {
       this.dirX = Math.cos(this.yaw); this.dirY = Math.sin(this.yaw);
       this.facing = this.horseFacing;
       this.vx = this.vy = this.currentSpeed = this.dashTimer = 0;
+      this._heroAnimationAnchor = { x: this.x, y: this.y, mounted: true };
+      this._playHeroAction('mount', 80);
       return navigation.setState('mounted','Ты в седле.');
     }
     return navigation.request();
@@ -1023,6 +1074,7 @@ export class WorldEngine {
     this.dashCooldown = 1.45 * cdReduce;
     this.dashTimer = 0.22;
     this.evadeIframeTimer = 0.34;
+    this._playHeroAction('dash', 60);
     this.dashDirX = this.dirX || 1;
     this.dashDirY = this.dirY || 0;
     const len = Math.hypot(this.dashDirX, this.dashDirY) || 1;
@@ -1398,6 +1450,16 @@ export class WorldEngine {
       this.facing = Math.abs(aimX) > Math.abs(aimY) ? (aimX > 0 ? 'right' : 'left') : aimY > 0 ? 'down' : 'up';
     }
 
+    const combos = this.isMounted
+      ? ['mountedSlashRight', 'mountedSlashLeft', 'mountedOverhead', 'mountedThrust']
+      : this.isMoving
+        ? ['attackThrust', 'attackSlashRight', 'attackSlashLeft', 'attackLowSweep', 'attackUppercut', 'attackSpinningCut', 'attackOverhead', 'attackHeavyCleave', 'attackRiposte', 'attackPommel']
+        : ['attackSlashRight', 'attackSlashLeft', 'attackOverhead', 'attackThrust', 'attackUppercut', 'attackPommel', 'attackLowSweep', 'attackSpinningCut', 'attackRiposte', 'attackHeavyCleave'];
+    if (this._heroComboTimer <= 0) this._heroComboStep = 0;
+    const clip = combos[this._heroComboStep++ % combos.length];
+    this._heroComboTimer = 2;
+    this._playHeroAction(clip, 60);
+
     const fxRgb = this._getSwordFxRgb();
     this.swordArcs.push({
       x: this.x,
@@ -1451,6 +1513,7 @@ export class WorldEngine {
       res.messages.push('Health already full.');
       return res;
     }
+    this._playHeroAction(this.isMounted ? 'mountedFlask' : 'flask', 60);
     this.flasks--;
     this.flaskCooldown = 2.4;
     this.flaskHotTimer = 1.25;
@@ -1464,12 +1527,21 @@ export class WorldEngine {
     return res;
   }
 
-  /** [2 / RMB]: Shield Bash / Tactical Parry + Guard Barrier */
+  /** [2 / RMB]: Sword Parry + Guard Barrier (legacy method/save keys retained). */
   triggerShieldBash() {
     const res = { fired: false, xpGained: 0, messages: [] };
     if (this.bashCooldown > 0 || this.stamina < 18) return res;
     this.stamina -= 18;
     this.bashCooldown = 4.0;
+    let attacker = this.getLockedTarget();
+    if (!attacker) {
+      let nearest = 160;
+      for (const enemy of this.enemies) {
+        const distance = Math.hypot(enemy.x - this.x, enemy.y - this.y);
+        if (enemy.alive && distance < nearest) { nearest = distance; attacker = enemy; }
+      }
+    }
+    this._playHeroAction(this._heroParryClip(attacker), 60);
     this.build.parryBuffTimer = 2.8;
     this.build.recompute();
     const c = this.build.computed;
@@ -1478,7 +1550,7 @@ export class WorldEngine {
     this.playerBleedTimer = 0;
     res.fired = true;
 
-    this._spawnFloatingText(this.x, this.y - 42, `GUARD +${barrier}`, 0.45, 0.85, 1.0, 11);
+    this._spawnFloatingText(this.x, this.y - 42, `${this.language === 'ru' ? 'ПАРИРОВАНИЕ МЕЧОМ · ЗАЩИТА' : 'SWORD PARRY · GUARD'} +${barrier}`, 0.45, 0.85, 1.0, 11);
     this._spawnParticles(this.x, this.y - 10, 12, '+', 13, 0.95, 0.85, 0.3, 100);
 
     for (const e of this.enemies) {
@@ -1498,6 +1570,7 @@ export class WorldEngine {
     if (this.rendCooldown > 0 || this.stamina < 24) return res;
     this.stamina -= 24;
     this.rendCooldown = 6.0;
+    this._playHeroAction('rend', 60);
     this.slashTimer = 0.28;
     res.fired = true;
 
@@ -1538,6 +1611,7 @@ export class WorldEngine {
     const res = { fired: false, messages: [] };
     if (this.bloodCooldown > 0) return res;
     this.bloodCooldown = 10.0;
+    this._playHeroAction('warcry', 60);
     this.build.bloodthirstTimer = 4.5;
     this.build.recompute();
     const heal = Math.round(this.build.computed.maxHp * 0.22);
@@ -1598,6 +1672,7 @@ export class WorldEngine {
     this.combatTimer = 0;
     this.flasks = this.build.computed.maxFlasks || 3;
     this.bossEffects.length = 0;
+    this.resetHeroAnimation();
     // Wounded bosses recover upon player wipe so boss encounters demand tactical survival!
     for (const e of this.enemies) {
       if (e.alive && e.isBoss && (e.hp < e.maxHp || e.engaged)) {
@@ -1654,6 +1729,12 @@ export class WorldEngine {
     scaleWorldEnemies(this);
     const out = { damageToPlayer: 0, xpGained: 0, messages: [] };
     this.simTime += dt;
+    const animationAnchor = this._heroAnimationAnchor;
+    // Loading, rifts and teleports cannot drag an old swing or dash to a new scene.
+    const teleported = Math.hypot(this.x - animationAnchor.x, this.y - animationAnchor.y) > 120;
+    if (teleported) this.vx = this.vy = this.currentSpeed = this.dashTimer = 0;
+    if (teleported || animationAnchor.mounted !== this.isMounted) this.resetHeroAnimation();
+    const animationYaw = this.yaw;
 
     if (this.hitStop > 0) { this.hitStop = Math.max(0, this.hitStop - dt); dt *= 0.18; }
     // Cooldowns & Buff Timers
@@ -1696,6 +1777,7 @@ export class WorldEngine {
           facing: this.facing,
           yaw: this.yaw,
           mounted: this.isMounted,
+          animation: this.heroAnimator.state(),
           age: 0,
           life: 0.28
         });
@@ -2149,6 +2231,16 @@ export class WorldEngine {
                 : 'idle';
     }
 
+    this._heroComboTimer = Math.max(0, this._heroComboTimer - dt);
+    this.heroRestTimer = Math.max(0, this.heroRestTimer - dt);
+    if (this.isMoving || this.combatTimer > 0) this.heroRestTimer = 0;
+    this.heroAnimator.update(dt, {
+      mounted: this.isMounted, moving: this.isMoving, speed: this.currentSpeed,
+      turnRate: dt > 0 ? Math.atan2(Math.sin(this.yaw - animationYaw), Math.cos(this.yaw - animationYaw)) / dt : 0,
+      combat: this.combatTimer > 0 || !!this.getLockedTarget() || this.build.parryBuffTimer > 0,
+      gallopBlend: this.gallopBlend, resting: this.heroRestTimer > 0
+    });
+    this._heroAnimationAnchor = { x: this.x, y: this.y, mounted: this.isMounted };
     return out;
   }
 
@@ -2169,14 +2261,16 @@ export class WorldEngine {
     // A fan can overlap at its source; one impact must not become five instant hits.
     if (sourceEnemy?.isBoss && this.bossImpactCooldown > 0) return 0;
     if (this.evadeIframeTimer > 0 || this.rng() * 100 < c.evasion) {
+      if (this.evadeIframeTimer <= 0) this._playHeroAction(this._heroImpactDirection(sourceEnemy).side >= 0 ? 'dodgeLeft' : 'dodgeRight', 70);
       this._spawnFloatingText(this.x, this.y - 34, 'EVADED!', 0.45, 0.96, 0.88, 11);
       return 0;
     }
     let incoming = rawDmg * (1 - c.armorReductionPct / 100);
     const blocked = this.rng() * 100 < c.blockChance;
     if (blocked) {
+      this._playHeroAction(this._heroParryClip(sourceEnemy), 60);
       incoming *= this.build.parryBuffTimer > 0 ? 0.18 : 0.32;
-      this._spawnFloatingText(this.x, this.y - 34, 'BLOCKED!', 0.45, 0.78, 1.0, 11);
+      this._spawnFloatingText(this.x, this.y - 34, this.language === 'ru' ? 'ПАРИРОВАНО!' : 'PARRIED!', 0.45, 0.78, 1.0, 11);
       if (sourceEnemy && c.thornsPct > 0) {
         const ret = Math.max(2, Math.round((rawDmg - incoming) * (c.thornsPct / 100)));
         sourceEnemy.hp = Math.max(1, sourceEnemy.hp - ret);
@@ -2186,13 +2280,15 @@ export class WorldEngine {
     let taken = Math.max(1, Math.round(incoming));
     if (this.guardShield > 0) {
       const absorbed = Math.min(this.guardShield, taken);
+      if (!blocked) this._playHeroAction(this._heroParryClip(sourceEnemy), 60);
       this.guardShield -= absorbed;
       taken -= absorbed;
-      this._spawnFloatingText(this.x, this.y - 38, `GUARDED -${absorbed}`, 0.48, 0.86, 1.0, 10);
+      this._spawnFloatingText(this.x, this.y - 38, `${this.language === 'ru' ? 'ЗАЩИТА' : 'GUARDED'} -${absorbed}`, 0.48, 0.86, 1.0, 10);
     }
     if (taken > 0) {
       if (sourceEnemy?.isBoss) this.bossImpactCooldown = .32;
       this.hp = Math.max(0, this.hp - taken);
+      if (!blocked) this._playHeroAction(rawDmg >= c.maxHp * .22 ? 'stagger' : 'hit' + this._heroImpactDirection(sourceEnemy).direction, 70);
       out.damageToPlayer += taken;
       this._spawnFloatingText(this.x, this.y - 24, `-${taken}`, 1.0, 0.25, 0.25, 12);
       if (!blocked && (rawDmg >= 20 || (sourceEnemy && (sourceEnemy.kind === 'wolf' || sourceEnemy.kind === 'spider_boss' || sourceEnemy.kind === 'hydra_boss'))) && this.rng() < 0.32) {
@@ -2301,6 +2397,14 @@ export class WorldEngine {
         gallopBlend: actor.mounted ? (this.adventurers.includes(actor) ? .4 : .5) : 0
       }));
     }
+    const heroAnimationPose = this.heroAnimator.sample({ gaitPhase: heroMotion.visualGaitPhase });
+    const remoteAnimationPoses = new Map((this.remotePlayers || []).map(peer => {
+      const animation = peer.heroAnimation;
+      const clip = animation && Object.hasOwn(HERO_ANIMATIONS, animation.id) ? HERO_ANIMATIONS[animation.id] : null;
+      const age = Number.isFinite(peer._seenAt) ? clamp((performance.now() - peer._seenAt) / 1000, 0, .25) : 0;
+      const progress = clip && Number.isFinite(animation.progress) ? animation.progress + age / clip.duration : 0;
+      return [peer, clip ? sampleHeroAnimation(animation.id, clip.loop ? progress % 1 : clamp(progress, 0, 1), { mounted: !!peer.mounted, gaitPhase: peer.visualGaitPhase }) : null];
+    }));
     const footFrame = getHeroModelFrame();
     const horseFrame = getHeroModelFrame({ isMounted: this.isMounted, showMountBody: true });
     this.renderCamera = { ...cam };
@@ -2689,6 +2793,7 @@ export class WorldEngine {
         cols: g.cols,
         rows: g.rows,
         worldSpan: frame.span,
+        samplingSpan: frame.samplingSpan,
         cellScreenSize: g.cellScreenSize,
         alphaMult: 0.78,
         isReflection: true,
@@ -2718,6 +2823,7 @@ export class WorldEngine {
           cols: g.cols,
           rows: g.rows,
           worldSpan: frame.span,
+          samplingSpan: frame.samplingSpan,
           cellScreenSize: g.cellScreenSize,
           alphaMult: 0.78,
           isReflection: true,
@@ -2726,6 +2832,7 @@ export class WorldEngine {
           elapsed,
           buildModel: (buf) =>
             buildHeroKnight3D(buf, {
+              animationPose: remoteAnimationPoses.get(rp),
               facing: rp.facing || 'right',
               headingYaw: rp.visualYaw ?? rp.yaw ?? 0,
               isMounted: !!rp.mounted,
@@ -2758,6 +2865,7 @@ export class WorldEngine {
         cols: g.cols,
         rows: g.rows,
         worldSpan: horseFrame.span,
+        samplingSpan: horseFrame.samplingSpan,
         cellScreenSize: g.cellScreenSize,
         surfaceDetail: .75,
         alphaMult: 0.78,
@@ -2767,6 +2875,7 @@ export class WorldEngine {
         elapsed,
         buildModel: (buf) =>
           buildHeroKnight3D(buf, {
+            animationPose: heroAnimationPose,
             facing: this.horseFacing,
             headingYaw: horseMotion.visualYaw,
             isMounted: this.isMounted,
@@ -2798,6 +2907,7 @@ export class WorldEngine {
         cols: g.cols,
         rows: g.rows,
         worldSpan: footFrame.span,
+        samplingSpan: footFrame.samplingSpan,
         cellScreenSize: g.cellScreenSize,
         surfaceDetail: .75,
         alphaMult: 0.78,
@@ -2807,6 +2917,7 @@ export class WorldEngine {
         elapsed,
         buildModel: (buf) =>
           buildHeroKnight3D(buf, {
+            animationPose: heroAnimationPose,
             facing: this.facing,
             headingYaw: heroMotion.visualYaw,
             isMounted: false,
@@ -3324,12 +3435,13 @@ export class WorldEngine {
         cols: ghostGrid.cols,
         rows: ghostGrid.rows,
         worldSpan: frame.span,
+        samplingSpan: frame.samplingSpan,
         cellScreenSize: ghostGrid.cellScreenSize,
         alphaMult: alpha,
         rimColor: [0.4, 0.92, 1.0],
         elapsed,
         glowMask: true,
-        buildModel: (buf) => buildHeroKnight3D(buf, { facing: gh.facing, headingYaw: gh.yaw, isMounted: gh.mounted, isMoving: true, moveBlend: 1, gaitPhase: heroMotion.visualGaitPhase - gh.age * 8, isDashing: true, showMountBody: gh.mounted, showRiderBody: true })
+        buildModel: (buf) => buildHeroKnight3D(buf, { animationPose: gh.animation ? sampleHeroAnimation(gh.animation.id, gh.animation.progress, { mounted: gh.mounted }) : heroAnimationPose, facing: gh.facing, headingYaw: gh.yaw, isMounted: gh.mounted, isMoving: true, moveBlend: 1, gaitPhase: heroMotion.visualGaitPhase - gh.age * 8, isDashing: true, showMountBody: gh.mounted, showRiderBody: true })
       });
     }
 
@@ -3351,6 +3463,7 @@ export class WorldEngine {
         cols: advGrid.cols,
         rows: advGrid.rows,
         worldSpan: frame.span,
+        samplingSpan: frame.samplingSpan,
         cellScreenSize: advGrid.cellScreenSize,
         alphaMult: 0.99,
         rimColor: a.hitFlash > 0 ? [1, .42, .33] : [.48, .86, 1],
@@ -3384,6 +3497,7 @@ export class WorldEngine {
           cols: advGrid.cols,
           rows: advGrid.rows,
           worldSpan: frame.span,
+          samplingSpan: frame.samplingSpan,
           cellScreenSize: advGrid.cellScreenSize,
           alphaMult: 0.99,
           rimColor: [0.45, 1.0, 0.82],
@@ -3392,6 +3506,7 @@ export class WorldEngine {
           enableMultiSize: true,
           buildModel: (buf) =>
             buildHeroKnight3D(buf, {
+              animationPose: remoteAnimationPoses.get(rp),
               facing: rp.facing || 'right',
               headingYaw: rp.visualYaw ?? rp.yaw ?? 0,
               isMounted: !!rp.mounted,
@@ -3548,11 +3663,11 @@ export class WorldEngine {
       worldY: this.horseY,
       worldZ: horseZ,
       worldTiltY: WORLD_TILT_Y,
-      cacheKey: 'local_mount',
       surfaceDetail: 1,
       cols: mountGrid.cols,
       rows: mountGrid.rows,
       worldSpan: horseFrame.span,
+      samplingSpan: horseFrame.samplingSpan,
       cellScreenSize: mountGrid.cellScreenSize,
       alphaMult: 0.99,
       rimColor: this.playerBleedTimer > 0 ? [1.0, 0.25, 0.28] : this.guardShield > 0 ? [0.45, 0.88, 1.0] : activeMat?.halo ? [1.0, 0.68, 0.28] : [1.0, 0.84, 0.48],
@@ -3561,6 +3676,7 @@ export class WorldEngine {
       enableMultiSize: true,
       buildModel: (buf) =>
         buildHeroKnight3D(buf, {
+          animationPose: heroAnimationPose,
           facing: this.horseFacing,
           headingYaw: horseMotion.visualYaw,
           isMounted: this.isMounted,
@@ -3589,11 +3705,11 @@ export class WorldEngine {
         worldY: this.y,
         worldZ: heroZ,
         worldTiltY: WORLD_TILT_Y,
-        cacheKey: 'local_rider',
         surfaceDetail: 1,
         cols: footGrid.cols,
         rows: footGrid.rows,
         worldSpan: footFrame.span,
+        samplingSpan: footFrame.samplingSpan,
         cellScreenSize: footGrid.cellScreenSize,
         alphaMult: 0.99,
         rimColor: this.playerBleedTimer > 0 ? [1.0, 0.25, 0.28] : this.guardShield > 0 ? [0.45, 0.88, 1.0] : activeMat?.halo ? [1.0, 0.68, 0.28] : [1.0, 0.84, 0.48],
@@ -3602,6 +3718,7 @@ export class WorldEngine {
         enableMultiSize: true,
         buildModel: (buf) =>
           buildHeroKnight3D(buf, {
+            animationPose: heroAnimationPose,
             facing: this.facing,
             headingYaw: heroMotion.visualYaw,
             isMounted: false,

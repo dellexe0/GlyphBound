@@ -1,5 +1,6 @@
 import { Ascii3DBuffer, CHARACTER_SURFACE_MATERIALS, TILT_Y, rotZ, clamp, lerp } from '../engine/Ascii3DRasterizer.js';
 import { sampleHorseGait, transformHorseBody } from './HorseGait.js';
+import { normalizeHeroPose, solveHeroLimb, constrainHeroGrip, rotateHeroPoint } from './HeroRig.js';
 
 const sharedBuf = new Ascii3DBuffer(64, 64, 110, 110, false);
 const animationBuffers = new Map();
@@ -159,6 +160,7 @@ export function emitPureAscii3DSprite({
   cols = 58,
   rows = 58,
   worldSpan = 104,
+  samplingSpan = worldSpan,
   cellScreenSize = 3.2,
   alphaMult = 0.98,
   isReflection = false,
@@ -183,8 +185,9 @@ export function emitPureAscii3DSprite({
   rows = Math.round(rows * 1.18);
   const screenScale = Math.abs(toScreenX(worldX + 1) - toScreenX(worldX));
   const detail = Number.isFinite(surfaceDetail) ? clamp(surfaceDetail, 0, 1) : 0;
+  const sampleSpan = Number.isFinite(samplingSpan) && samplingSpan > 0 && samplingSpan <= worldSpan ? samplingSpan : worldSpan;
   if (detail > 0) {
-    const pixelSpan = worldSpan * screenScale;
+    const pixelSpan = sampleSpan * screenScale;
     if (isReflection) {
       // Reflections retain their existing sampling and small distorted marks.
       cols = Math.max(cols, Math.min(Math.round(cols * (1 + detail * .4)), Math.floor(pixelSpan * 1.92 / 1.02)));
@@ -201,15 +204,25 @@ export function emitPureAscii3DSprite({
       rows = Math.min(maxRows, Math.max(10, Math.floor(pixelSpan / (glyphHeight * .80))));
     }
   }
-  cellScreenSize = worldSpan / cols * 1.92 * screenScale;
+  const stepX = sampleSpan / cols, stepY = sampleSpan / rows, baseRowCount = rows;
+  cellScreenSize = stepX * 1.92 * screenScale;
+  // More room for raised blades must not move every surface ray through the
+  // body. Pad with whole cells while retaining the old pitch and grid phase.
+  const extra = worldSpan - sampleSpan, topFactor = isReflection ? .24 : .72;
+  const padX = Math.ceil(extra * .5 / stepX), padTop = Math.ceil(extra * topFactor / stepY);
+  const padBottom = Math.ceil(extra * (1 - topFactor) / stepY);
+  const originX = -sampleSpan * .5 - padX * stepX;
+  const originY = -sampleSpan * topFactor - padTop * stepY;
+  cols += padX * 2; rows += padTop + padBottom;
+  const spanX = cols * stepX, spanY = rows * stepY;
   let buffer = sharedBuf;
   let needsBuild = true;
   if (cacheKey) {
-    const key = `${cacheKey}_${cols}_${rows}_${worldSpan}_${isReflection}`;
+    const key = `${cacheKey}_${cols}_${rows}_${worldSpan}_${sampleSpan}_${isReflection}`;
     let entry = animationBuffers.get(key);
     if (!entry) {
       if (animationBuffers.size >= 72) animationBuffers.delete(animationBuffers.keys().next().value);
-      entry = { buffer: new Ascii3DBuffer(cols, rows, worldSpan, worldSpan, isReflection), frame: -1 };
+      entry = { buffer: new Ascii3DBuffer(cols, rows, spanX, spanY, isReflection), frame: -1 };
       animationBuffers.set(key, entry);
     }
     buffer = entry.buffer;
@@ -218,7 +231,9 @@ export function emitPureAscii3DSprite({
     entry.frame = frame;
   }
   if (needsBuild) {
-    buffer.resize(cols, rows, worldSpan, worldSpan, isReflection);
+    buffer.resize(cols, rows, spanX, spanY, isReflection);
+    buffer.originX = originX; buffer.originY = originY;
+    buffer.reflectionRowOffset = padTop; buffer.reflectionRowCount = baseRowCount;
     if (detail > 0 && !isReflection && Math.max(buffer.stepX, buffer.stepY) > 2) bladeCoverageTargets.add(buffer);
     try { buildModel(buffer); }
     finally { bladeCoverageTargets.delete(buffer); }
@@ -267,7 +282,8 @@ export function buildHeroKnight3D(
     elapsed = 0,
     showMountBody = true,
     showRiderBody = true,
-    previewFocusSlot = null
+    previewFocusSlot = null,
+    animationPose = null
   }
 ) {
   const bladeCapsules = bladeCoverageTargets.has(buf) ? [] : null;
@@ -325,6 +341,7 @@ export function buildHeroKnight3D(
   const eye = matRgb(.08, .19, .22, 2);
   const blade = getSwordFxMaterial(swordFx);
   const mounted = isMounted && showMountBody;
+  const motion = normalizeHeroPose(animationPose, mounted);
 
   // A tall saddle horse: long clean legs, tucked belly and an elevated, arched neck.
   // The sparse tack follows the anatomy instead of concealing it under a skirt.
@@ -461,7 +478,18 @@ export function buildHeroKnight3D(
       addTri(ax, ay, az, bx, by, bz, cx, cy, cz, material, ...rest) { buf.addTri(ax, ay, az, bx, by, bz, cx, cy, cz, riderMaterial(material), ...rest); }
     };
     // Raised standing hips keep long legs and relaxed knees; mounted hips stay on the saddle.
-    const pelvis = (mounted ? 34.2 : 20.2) + bob;
+    let pelvis = (mounted ? 34.2 : 20.2) + bob + (motion?.root[2] || 0);
+    if (motion && !mounted) for (const side of [-1, 1]) {
+      const f = footCycle(gaitPhase + (side < 0 ? 0 : Math.PI), .63, 4.8, 4);
+      const foot = side < 0 ? motion.leftFoot : motion.rightFoot;
+      const dx = f.x + foot[0] - (-.7 + motion.root[0]);
+      const dy = side * 3 + foot[1] - (side * 2.65 + motion.root[1]);
+      const ceiling = 2 + f.lift + foot[2] + Math.sqrt(Math.max(1, 18.3999 ** 2 - dx * dx - dy * dy));
+      // A small smooth hip drop keeps a planted foot planted at full stride;
+      // neither leg scales and the ankle is never lifted to fake extra reach.
+      const over = pelvis - ceiling;
+      pelvis -= .5 * (over + Math.sqrt(over * over + .0004));
+    }
     const waist = pelvis + 2.7;
     const shoulder = pelvis + 13.1;
     const head = pelvis + 18.3;
@@ -475,16 +503,25 @@ export function buildHeroKnight3D(
       const distance = Math.max(.01, Math.hypot(dx, dz));
       const along = clamp(distance / 2, 0, 9.2);
       const bend = Math.sqrt(Math.max(0, 9.2 ** 2 - along ** 2));
-      const kneeX = mounted ? 3.2 + step : -.7 + dx * .5 - dz / distance * bend;
-      const kneeY = side * (mounted ? 6.9 : 2.9);
-      const kneeZ = mounted ? pelvis - 6 + Math.sin(gaitPhase * 2 - .5) * activity * .22 : pelvis + dz * .5 + dx / distance * bend;
-      const ankleX = mounted ? .9 : step;
-      const ankleY = side * (mounted ? 7.15 : 3);
-      const ankleZ = mounted ? pelvis - 14.2 : 2 + lift;
-      addBoneRot(riderBuf, -.7, hipY, pelvis, kneeX, kneeY, kneeZ, 2.25, 1.8, links, yaw);
-      addBoneRot(riderBuf, -.3, hipY, pelvis - 1, kneeX + .3, kneeY, kneeZ + 1.3, 1.85, 1.5, plate, yaw);
+      let kneeX = mounted ? 3.2 + step : -.7 + dx * .5 - dz / distance * bend;
+      let kneeY = side * (mounted ? 6.9 : 2.9);
+      let kneeZ = mounted ? pelvis - 6 + Math.sin(gaitPhase * 2 - .5) * activity * .22 : pelvis + dz * .5 + dx / distance * bend;
+      let ankleX = mounted ? .9 : step;
+      let ankleY = side * (mounted ? 7.15 : 3);
+      let ankleZ = mounted ? pelvis - 14.2 : 2 + lift;
+      const hipX = -.7 + (motion?.root[0] || 0), shiftedHipY = hipY + (motion?.root[1] || 0);
+      if (motion && !mounted) {
+        const offset = side < 0 ? motion.leftFoot : motion.rightFoot;
+        ankleX += offset[0]; ankleY += offset[1]; ankleZ += offset[2];
+        const leg = solveHeroLimb([hipX, shiftedHipY, pelvis], [ankleX, ankleY, ankleZ], 9.2, 9.2,
+          [7, side * 4.2, pelvis - 8]);
+        [kneeX, kneeY, kneeZ] = leg.joint;
+        [ankleX, ankleY, ankleZ] = leg.end;
+      }
+      addBoneRot(riderBuf, hipX, shiftedHipY, pelvis, kneeX, kneeY, kneeZ, 2.25, 1.8, links, yaw);
+      addBoneRot(riderBuf, hipX + .4, shiftedHipY, pelvis - 1, kneeX + .3, kneeY, kneeZ + 1.3, 1.85, 1.5, plate, yaw);
       addEllipRot(riderBuf, kneeX + .55, kneeY, kneeZ, 1.85, 1.7, 1.85, trim, yaw);
-      addBoneRot(riderBuf, kneeX, kneeY, kneeZ - 1, ankleX, ankleY, ankleZ, 1.65, 1.15, steel, yaw);
+      addBoneRot(riderBuf, kneeX, kneeY, kneeZ - (motion ? 0 : 1), ankleX, ankleY, ankleZ, 1.65, 1.15, steel, yaw);
       addBoneRot(riderBuf, kneeX + .6, kneeY, kneeZ - .9, ankleX + .6, ankleY, ankleZ + .7, .6, .45, plate, yaw);
       addEllipRot(riderBuf, ankleX + 1, ankleY, ankleZ - .8, 2.2, 1.28, .95, plate, yaw);
       // Raised knee boss, fitted calf straps and three overlapping sabaton lames
@@ -502,12 +539,18 @@ export function buildHeroKnight3D(
 
     // Torso weight rolls over the planted leg and leans into travel/turns.
     // Apply the shear only above the hips, keeping the planted feet stationary.
-    const attackTwist = poseAt(clamp(slashProgress, 0, 1), [[0, 0], [.2, -.14], [.57, .18], [.76, .11], [1, 0]]);
+    const attackTwist = motion?.torso[0] ?? poseAt(clamp(slashProgress, 0, 1), [[0, 0], [.2, -.14], [.57, .18], [.76, .11], [1, 0]]);
     const torsoYaw = yaw + Math.sin(gaitPhase) * activity * .055 + attackTwist;
     const forwardLean = activity * (mounted ? .018 + gallop * .025 : .035) - (mounted ? horsePose.pitch * .45 : 0);
     const sideLean = turn * .045 + (mounted ? horsePose.roll * .45 : Math.sin(gaitPhase) * activity * .014);
     const cYaw = Math.cos(yaw), sYaw = Math.sin(yaw);
     const shifted = (x, y, z) => {
+      if (motion) {
+        const local = [x * cYaw + y * sYaw, -x * sYaw + y * cYaw, z];
+        const [px, py, pz] = rotateHeroPoint(local, [0, motion.torso[1] + forwardLean, motion.torso[2] + sideLean], [0, 0, waist]);
+        return [(px + motion.root[0]) * cYaw - (py + motion.root[1]) * sYaw,
+          (px + motion.root[0]) * sYaw + (py + motion.root[1]) * cYaw, pz];
+      }
       const height = z - pelvis;
       return [x + height * (cYaw * forwardLean - sYaw * sideLean),
         y + height * (sYaw * forwardLean + cYaw * sideLean), z];
@@ -520,7 +563,7 @@ export function buildHeroKnight3D(
     };
 
     // Thin folded cloth falls behind the body; no inflated cape capsules.
-    const flutter = Math.sin(elapsed * 2.8 + gaitPhase * .8 - .7) * (.65 + activity * 1.75) - turn * 1.2;
+    const flutter = Math.sin(elapsed * 2.8 + gaitPhase * .8 - .7) * (.65 + activity * 1.75) - turn * 1.2 + (motion?.cape || 0);
     const capeBottom = mounted ? pelvis - 5.8 : 7.5;
     const capeBack = mounted ? -10.8 - gallop * activity * 2 : -8.6 - activity * 2;
     for (const side of [-1, 1]) {
@@ -586,73 +629,101 @@ export function buildHeroKnight3D(
     // Arched steel helm, recessed visor and a mail coif, studied from the
     // reference equipment clip. The dark face is opaque, never a hole through
     // which bright grass can show. Adult head proportions stay unchanged.
+    const headPoint = (x, y, z) => {
+      const c = Math.cos(torsoYaw), sn = Math.sin(torsoYaw);
+      const local = [x * c + y * sn, -x * sn + y * c, z];
+      const [px, py, pz] = rotateHeroPoint(local, motion.head, [0, 0, head - 3.1]);
+      return [px * c - py * sn, px * sn + py * c, pz];
+    };
+    const headBuf = motion ? {
+      addEllipsoid(x, y, z, rx, ry, rz, mat, shapeYaw = 0, ...rest) {
+        torsoBuf.addEllipsoid(...headPoint(x, y, z), rx, ry, rz, mat, shapeYaw + motion.head[0], ...rest);
+      },
+      addBox(x, y, z, hx, hy, hz, mat, shapeYaw = 0, ...rest) {
+        torsoBuf.addBox(...headPoint(x, y, z), hx, hy, hz, mat, shapeYaw + motion.head[0], ...rest);
+      },
+      addCapsule(ax, ay, az, bx, by, bz, ...rest) {
+        torsoBuf.addCapsule(...headPoint(ax, ay, az), ...headPoint(bx, by, bz), ...rest);
+      },
+      addTri(ax, ay, az, bx, by, bz, cx, cy, cz, ...rest) {
+        torsoBuf.addTri(...headPoint(ax, ay, az), ...headPoint(bx, by, bz), ...headPoint(cx, cy, cz), ...rest);
+      }
+    } : torsoBuf;
     const visor = { ...skin, r: .035, g: .049, b: .065 };
     surfaceFamilies.set(visor, 'face');
-    addEllipRot(torsoBuf, -.25, 0, head - .1, 2.9, 2.7, 3.6, links, torsoYaw);
-    addEllipRot(torsoBuf, 0, 0, shoulder + 1.8, 2.5, 3.05, 2.1, links, torsoYaw);
-    addEllipRot(torsoBuf, -.25, 0, head + 2.1, 2.9, 2.8, 1.9, plate, torsoYaw);
-    addBoxRot(torsoBuf, 2.25, 0, head - .15, .8, 1.9, 2.1, visor, torsoYaw);
-    addBoneRot(torsoBuf, 2.3, -2.28, head + 1.5, 2.3, 2.28, head + 1.5, .24, .24, trim, torsoYaw);
+    addEllipRot(headBuf, -.25, 0, head - .1, 2.9, 2.7, 3.6, links, torsoYaw);
+    addEllipRot(headBuf, 0, 0, shoulder + 1.8, 2.5, 3.05, 2.1, links, torsoYaw);
+    addEllipRot(headBuf, -.25, 0, head + 2.1, 2.9, 2.8, 1.9, plate, torsoYaw);
+    addBoxRot(headBuf, 2.25, 0, head - .15, .8, 1.9, 2.1, visor, torsoYaw);
+    addBoneRot(headBuf, 2.3, -2.28, head + 1.5, 2.3, 2.28, head + 1.5, .24, .24, trim, torsoYaw);
     for (const side of [-1, 1]) {
-      addBoneRot(torsoBuf, 1.9, side * 2.38, head + 1.6, 2.3, side * 2.25, head - 1.9, .46, .30, plate, torsoYaw);
-      addEllipRot(torsoBuf, 1.65, side * 2.25, head - 1.25, .8, .55, 1.3, steel, torsoYaw);
+      addBoneRot(headBuf, 1.9, side * 2.38, head + 1.6, 2.3, side * 2.25, head - 1.9, .46, .30, plate, torsoYaw);
+      addEllipRot(headBuf, 1.65, side * 2.25, head - 1.25, .8, .55, 1.3, steel, torsoYaw);
     }
-    addBoneRot(torsoBuf, 3.13, 0, head + .95, 3.13, 0, head - 1.95, .2, .27, steel, torsoYaw);
-    addBoneRot(torsoBuf, 2.4, -1.8, head - 2.1, 2.4, 1.8, head - 2.1, .27, .27, steel, torsoYaw);
-    addBoneRot(torsoBuf, -.2, 0, head + 3.7, -3.1, 0, head + 4.05, .7, .55, capeBright, torsoYaw);
-    addBoneRot(torsoBuf, -3.1, 0, head + 4.05, -4.4, .25, head + 2.7, .55, .15, capeDark, torsoYaw);
+    addBoneRot(headBuf, 3.13, 0, head + .95, 3.13, 0, head - 1.95, .2, .27, steel, torsoYaw);
+    addBoneRot(headBuf, 2.4, -1.8, head - 2.1, 2.4, 1.8, head - 2.1, .27, .27, steel, torsoYaw);
+    addBoneRot(headBuf, -.2, 0, head + 3.7, -3.1, 0, head + 4.05, .7, .55, capeBright, torsoYaw);
+    addBoneRot(headBuf, -3.1, 0, head + 4.05, -4.4, .25, head + 2.7, .55, .15, capeDark, torsoYaw);
 
-    // An open left elbow and a slender kite shield do not cover the torso's waistline.
+    // Shield-free longsword stance. Each arm has a true shoulder/elbow/wrist
+    // chain; the free hand balances travel, gestures, or joins the pommel.
     const armSwing = walking ? -Math.sin(gaitPhase) * activity * 2.8 : Math.sin(gaitPhase * 2 - .7) * activity * .35;
-    addBoneRot(torsoBuf, 0, -5.9, shoulder - 1.2, 1.6 + armSwing, -7.4, shoulder - 6.2, 1.75, 1.3, links, torsoYaw);
-    addBoneRot(torsoBuf, 1.6 + armSwing, -7.4, shoulder - 6.2, 4 + armSwing, -7.2, shoulder - 8.5, 1.45, 1.1, links, torsoYaw);
-    addEllipRot(torsoBuf, 1.6 + armSwing, -7.4, shoulder - 6.2, 1.55, 1.5, 1.25, steel, torsoYaw);
-    addEllipRot(torsoBuf, 4 + armSwing, -7.2, shoulder - 8.5, 1.2, 1.2, 1.12, links, torsoYaw);
-    if (!previewFocusSlot) {
-    const shieldX = 4.4 + armSwing;
-    const shieldY = -8.1;
-    const shieldZ = shoulder - 7.8;
-    addBoxRot(torsoBuf, shieldX, shieldY, shieldZ + 1, .7, 3, 4.2, steel, torsoYaw, 0, 0, 0, .16);
-    addTriRot(torsoBuf, shieldX + .9, shieldY - 3.1, shieldZ - 2.9, shieldX + .9, shieldY + 3.1, shieldZ - 2.9, shieldX + .9, shieldY, shieldZ - 7.2, plate, torsoYaw);
-    addBoxRot(torsoBuf, shieldX + .9, shieldY, shieldZ + 1, .25, 2.55, 3.55, capeBright, torsoYaw, 0, 0, 0, .16);
-    addBoneRot(torsoBuf, shieldX + 1.2, shieldY, shieldZ + 4.4, shieldX + 1.2, shieldY, shieldZ - 5.1, .18, .18, steel, torsoYaw);
-    for (const side of [-1, 1]) {
-      addBoneRot(torsoBuf, shieldX + 1.35, shieldY + side * 2.66, shieldZ + 4.25,
-        shieldX + 1.35, shieldY + side * 2.66, shieldZ - 2.8, .13, .13, trim, torsoYaw);
-      addBoneRot(torsoBuf, shieldX + 1.18, shieldY + side * 2.66, shieldZ - 2.8,
-        shieldX + 1.18, shieldY, shieldZ - 6.7, .14, .14, trim, torsoYaw);
-      for (const z of [-2.2, 3.8]) addEllipRot(torsoBuf, shieldX + 1.52, shieldY + side * 2.25, shieldZ + z,
-        .18, .2, .2, gold, torsoYaw);
-    }
-    addEllipRot(torsoBuf, shieldX + 1.45, shieldY, shieldZ + 1.2, .4, .7, .85, trim, torsoYaw);
-    }
-
-    // A tapered longsword sweeps through the attack, with an actual fine point.
     const attack = clamp(slashProgress, 0, 1);
     const restAngle = mounted ? .65 : .25;
     const angle = poseAt(attack, [[0, restAngle], [.2, -1.65], [.57, 1.8], [.76, 2.05], [1, restAngle]]);
     const handRaise = poseAt(attack, [[0, 0], [.2, 5], [.57, -1.2], [.76, -2.3], [1, 0]]);
     const armCounter = walking ? Math.sin(gaitPhase) * activity * 1.9 * (1 - Math.sin(attack * Math.PI)) : 0;
-    const elbow = [2.2 + Math.cos(angle) * 1.6 + armCounter * .5, 5.5 + Math.sin(angle) * 1.8, shoulder - 5.3 + handRaise * .5];
-    const hand = [4.1 + Math.cos(angle) * 3 + armCounter, 5.8 + Math.sin(angle) * 3, shoulder - 8.2 + handRaise];
-    addBoneRot(torsoBuf, 0, 5.9, shoulder - 1.2, ...elbow, 1.75, 1.3, links, torsoYaw);
-    addBoneRot(torsoBuf, ...elbow, ...hand, 1.45, 1.1, links, torsoYaw);
-    addEllipRot(torsoBuf, ...elbow, 1.5, 1.45, 1.2, steel, torsoYaw);
-    addEllipRot(torsoBuf, ...hand, 1.15, 1.12, 1.06, links, torsoYaw);
-    for (const t of [.38, .72]) {
-      const wrist = hand.map((v, i) => lerp(elbow[i], v, t));
-      addBoxRot(torsoBuf, ...wrist, 1.1, 1.18, .2, trim, torsoYaw, 0, 0, 0, angle * .25);
+    let rightArm = { start: [0, 5.9, shoulder - 1.2],
+      joint: [2.2 + Math.cos(angle) * 1.6 + armCounter * .5, 5.5 + Math.sin(angle) * 1.8, shoulder - 5.3 + handRaise * .5],
+      end: [4.1 + Math.cos(angle) * 3 + armCounter, 5.8 + Math.sin(angle) * 3, shoulder - 8.2 + handRaise] };
+    let leftArm = { start: [0, -5.9, shoulder - 1.2],
+      joint: [1.6 + armSwing, -7.4, shoulder - 6.2], end: [4 + armSwing, -7.2, shoulder - 8.5] };
+    let direction = [Math.cos(angle + .55), Math.sin(angle + .55), 0];
+    let guardSide = [-direction[1], direction[0], 0];
+    if (motion) {
+      const [sy, pitch, roll] = motion.sword;
+      direction = [Math.cos(sy) * Math.cos(pitch), Math.sin(sy) * Math.cos(pitch), Math.sin(pitch)];
+      const side = [-Math.sin(sy), Math.cos(sy), 0];
+      const up = [-Math.cos(sy) * Math.sin(pitch), -Math.sin(sy) * Math.sin(pitch), Math.cos(pitch)];
+      guardSide = side.map((v, i) => v * Math.cos(roll) + up[i] * Math.sin(roll));
+      rightArm = solveHeroLimb(rightArm.start,
+        [motion.rightHand[0], motion.rightHand[1], shoulder + motion.rightHand[2]], 6.2, 5.7, [-3, 10.5, shoulder - 4.2]);
+      if (motion.grip > 0) rightArm = solveHeroLimb(rightArm.start,
+        constrainHeroGrip(rightArm.start, leftArm.start, rightArm.end, direction, motion.grip),
+        6.2, 5.7, [-3, 10.5, shoulder - 4.2]);
+      const freeHand = [motion.leftHand[0], motion.leftHand[1], shoulder + motion.leftHand[2]];
+      const support = rightArm.end.map((v, i) => v - direction[i] * 3.15);
+      leftArm = solveHeroLimb(leftArm.start, freeHand.map((v, i) => lerp(v, support[i], motion.grip)),
+        6.2, 5.7, [-3, -10.5, shoulder - 4.2]);
     }
-    const dx = Math.cos(angle + .55), dy = Math.sin(angle + .55);
+    const drawArm = (arm, right) => {
+      addBoneRot(torsoBuf, ...arm.start, ...arm.joint, 1.75, 1.3, links, torsoYaw);
+      addBoneRot(torsoBuf, ...arm.joint, ...arm.end, 1.45, 1.1, links, torsoYaw);
+      addEllipRot(torsoBuf, ...arm.joint, 1.5, 1.45, 1.2, steel, torsoYaw);
+      addEllipRot(torsoBuf, ...arm.end, 1.15, 1.12, 1.06, links, torsoYaw);
+      if (right || motion) for (const t of [.38, .72]) {
+        const wrist = arm.end.map((v, i) => lerp(arm.joint[i], v, t));
+        addBoxRot(torsoBuf, ...wrist, 1.1, 1.18, .2, trim, torsoYaw, 0, 0, 0,
+          motion ? motion.sword[2] * .25 : angle * .25);
+      }
+    };
+    drawArm(leftArm, false); drawArm(rightArm, true);
+    const hand = rightArm.end;
+    const dx = direction[0], dy = direction[1];
     const restLift = mounted ? -8 : -4;
     const bladeLift = poseAt(attack, [[0, restLift], [.2, 13.8], [.57, -2.5], [.76, -3.5], [1, restLift]]);
-    const tip = [hand[0] + dx * 23.6, hand[1] + dy * 23.6, hand[2] + bladeLift];
+    const tip = motion ? hand.map((v, i) => v + direction[i] * 23.6)
+      : [hand[0] + dx * 23.6, hand[1] + dy * 23.6, hand[2] + bladeLift];
     if (!previewFocusSlot || previewFocusSlot === 'Weapon') {
-    addBoneRot(torsoBuf, hand[0] - dx * 3.2, hand[1] - dy * 3.2, hand[2] - 1.2, ...hand, .65, .65, leather, torsoYaw);
-    addEllipRot(torsoBuf, hand[0] - dx * 3.5, hand[1] - dy * 3.5, hand[2] - 1.35, .9, .9, .9, gold, torsoYaw);
-    addBoneRot(torsoBuf, hand[0] - dy * 3.3, hand[1] + dx * 3.3, hand[2] + .2, hand[0] + dy * 3.3, hand[1] - dx * 3.3, hand[2] + .2, .5, .5, gold, torsoYaw);
-    addBoneRot(torsoBuf, ...hand, ...tip, 1.05, .12, blade.blade, torsoYaw);
-    addBoneRot(torsoBuf, hand[0] + .3, hand[1], hand[2] + .4, tip[0], tip[1], tip[2] + .1, .35, .08, blade.edge, torsoYaw);
+      const hilt = motion ? hand.map((v, i) => v - direction[i] * 3.2) : [hand[0] - dx * 3.2, hand[1] - dy * 3.2, hand[2] - 1.2];
+      const pommel = motion ? hand.map((v, i) => v - direction[i] * 3.5) : [hand[0] - dx * 3.5, hand[1] - dy * 3.5, hand[2] - 1.35];
+      addBoneRot(torsoBuf, ...hilt, ...hand, .65, .65, leather, torsoYaw);
+      addEllipRot(torsoBuf, ...pommel, .9, .9, .9, gold, torsoYaw);
+      const crossA = hand.map((v, i) => v + guardSide[i] * 3.3 + (i === 2 ? .2 : 0));
+      const crossB = hand.map((v, i) => v - guardSide[i] * 3.3 + (i === 2 ? .2 : 0));
+      addBoneRot(torsoBuf, ...crossA, ...crossB, .5, .5, gold, torsoYaw);
+      addBoneRot(torsoBuf, ...hand, ...tip, 1.05, .12, blade.blade, torsoYaw);
+      addBoneRot(torsoBuf, hand[0] + .3, hand[1], hand[2] + .4, tip[0], tip[1], tip[2] + .1, .35, .08, blade.edge, torsoYaw);
     }
   }
   if (bladeCapsules?.length) preserveBladeCoverage(buf, bladeCapsules, arguments[1]);
