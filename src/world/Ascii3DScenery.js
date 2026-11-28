@@ -302,20 +302,64 @@ export function buildTree3D(buf, t, elapsed) {
  * 4. 3D Stratified Boulder / Cliff Formation + Sunlit Moss Cap!
  */
 export function buildBoulder3D(buf, rx, ry, hasMoss, isAutumn) {
-  const stoneMain = isAutumn ? matRgb(0.38, 0.25, 0.18, 3) : matRgb(0.26, 0.31, 0.33, 3);
-  const stoneRim = isAutumn ? matRgb(0.52, 0.35, 0.24, 3) : matRgb(0.47, 0.51, 0.52, 3);
-  const moss = matRgb(0.19, 0.40, 0.24, 5);
+  // Coursed masonry (type 3) belongs to buildings. These mineral surfaces get
+  // their breaks from the rock volumes, without repeating brick/mortar bands.
+  const mineral = (r, g, b) => ({ ...matRgb(r, g, b, 10), surfaceStyle: 1 });
+  const stoneMain = isAutumn ? mineral(.40, .36, .31) : mineral(.32, .40, .43);
+  const stoneRim = isAutumn ? mineral(.54, .49, .41) : mineral(.48, .55, .57);
+  const stoneSplit = isAutumn ? mineral(.31, .29, .26) : mineral(.25, .32, .35);
+  const moss = { ...matRgb(.19, .37, .24, 5), surfaceStyle: 1 };
   const hZ = ry * 1.38;
+  const lean = Math.sin(rx * .61 + ry * .37) * .08;
 
-  // Broad broken strata give each rock planar faces and a readable silhouette.
-  buf.addBox(0, 0, hZ * 0.28, rx * 0.86, ry * 0.80, hZ * 0.28, stoneMain, 0.12);
-  buf.addBox(rx * 0.12, -ry * 0.08, hZ * 0.67, rx * 0.68, ry * 0.66, hZ * 0.23, stoneRim, -0.16);
-  buf.addBox(-rx * 0.14, ry * 0.03, hZ * 0.93, rx * 0.48, ry * 0.53, hZ * 0.12, stoneMain, 0.22);
-  buf.addEllipsoid(-rx * 0.76, ry * 0.32, hZ * 0.16, rx * 0.46, ry * 0.44, hZ * 0.21, stoneMain);
+  // Two unequal weathered shoulders meet along a recessed split, with a
+  // rounded off-centre crown and separate fallen toes. Preserve the old 1.05h
+  // summit and caller-sized footprint, including the narrow reflection frame.
+  buf.addEllipsoid(-rx * .18, ry * .04, hZ * .34,
+    rx * .76, ry * .72, hZ * .36, stoneMain, 0, .11);
+  buf.addEllipsoid(rx * (.27 + lean), -ry * .10, hZ * .43,
+    rx * .61, ry * .62, hZ * .43, stoneSplit, 0, .12);
+  buf.addEllipsoid(-rx * (.19 + lean), -ry * .13, hZ * .75,
+    rx * .44, ry * .46, hZ * .30, stoneRim, 0, .09);
+  buf.addEllipsoid(-rx * .74, ry * .30, hZ * .13,
+    rx * .30, ry * .36, hZ * .17, stoneSplit, 0, .13);
+  buf.addEllipsoid(rx * .56, ry * .43, hZ * .14,
+    rx * .34, ry * .34, hZ * .18, stoneMain, 0, .12);
   if (hasMoss) {
-    buf.addEllipsoid(-rx * 0.16, -ry * 0.12, hZ * 1.04, rx * 0.47, ry * 0.43, hZ * 0.07, moss);
-    buf.addCapsule(-rx * 0.55, -ry * 0.1, hZ * 0.72, -rx * 0.68, ry * 0.12,
-      hZ * 0.39, rx * 0.13, rx * 0.07, moss);
+    buf.addEllipsoid(-rx * (.20 + lean), -ry * .14, hZ * 1.025,
+      rx * .26, ry * .27, hZ * .045, moss);
+    buf.addEllipsoid(rx * (.47 + lean), ry * .02, hZ * .82,
+      rx * .19, ry * .23, hZ * .055, moss);
+  }
+}
+
+/** Small water-worn slate outcrops, rather than the tall masonry cliff model. */
+export function buildLagoonBank3D(buf, bank) {
+  // Type 3 is coursed masonry in the rasterizer. Natural slate uses the compact
+  // mineral surface instead, with relief and separate stones supplying its seams.
+  const slate = [
+    { ...matRgb(.35, .43, .47, 10), surfaceStyle: 1 },
+    { ...matRgb(.43, .51, .54, 10), surfaceStyle: 1 },
+    { ...matRgb(.50, .57, .59, 10), surfaceStyle: 1 },
+    { ...matRgb(.29, .37, .40, 10), surfaceStyle: 1 }
+  ];
+  const moss = { ...matRgb(.19, .33, .25, 5), surfaceStyle: 1 };
+  // A reflected model includes the complete elevation above sea level. Its
+  // water-plane anchor stays at Z=0, so clipping and projection agree exactly.
+  const anchorZ = buf.mirrorZ ? 0 : bank.z;
+  for (const s of bank.stones) {
+    const z = s.groundZ - anchorZ + s.rz * .62;
+    const mat = slate[s.tone];
+    buf.addEllipsoid(s.x, s.y, z, s.rx, s.ry, s.rz, mat, s.yaw, .10);
+    // An offset crown breaks the perfect ovoid and catches a quieter silver rim.
+    if (!s.cobble) {
+      buf.addEllipsoid(s.x - s.rx * .18, s.y - s.ry * .12, z + s.rz * .40,
+        s.rx * .72, s.ry * .68, s.rz * .60, slate[(s.tone + 1) % 3], s.yaw + .21, .08);
+    }
+    if (s.moss) {
+      buf.addEllipsoid(s.x - s.rx * .20, s.y - s.ry * .10, z + s.rz * .91,
+        s.rx * .35, s.ry * .29, Math.max(.7, s.rz * .10), moss, s.yaw);
+    }
   }
 }
 

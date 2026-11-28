@@ -36,20 +36,44 @@ function hash3(x, y, z) {
   return n - Math.floor(n);
 }
 
-// Fine character surfaces use a compact material alphabet and fixed coverage.
-// This is selected per material, never globally for all metal, cloth or fur:
-// sparse sparkles / random size jumps make a small armored body look detached.
-function compactSurfaceGlyph(type, lit, spec, col, row) {
-  if (type === 9) return lit < .44 ? '∷' : ((col + (row & 1)) & 1) ? '⠶' : '⊙';
-  if (type === 4) return lit < .48 ? '╱' : lit < .75 ? '⌁' : '∷';
-  if (type === 1) return lit < .46 ? '∷' : ((col + row) & 1) ? '╱' : '╲';
-  if (type === 6) return lit < .48 ? '∷' : lit < .72 ? '◦' : lit < .91 ? '▱' : '◆';
-  const ramp = '∷≡⠶▱▰%';
-  return ramp[Math.min(ramp.length - 1, Math.floor(clamp(lit + spec * .05, 0, .999) * ramp.length))];
-}
-
+// Fixed character coverage prevents detached armor and oversized sword stars.
 function compactSurfaceScale(sizeBias, isSil) {
   return clamp(sizeBias || 1, .94, 1.06) * (isSil ? .98 : 1.04);
+}
+
+// Character-only surface families. Keep these separate from the shared lighting
+// material IDs: leather and a woven cloak both use the same diffuse shading.
+export const CHARACTER_SURFACE_MATERIALS = Object.freeze({
+  plate: 1, mail: 2, leather: 3, cloth: 4, face: 5, hair: 6
+});
+
+const CHARACTER_ALPHABETS = Object.freeze({
+  1: ['╱╲│─', '[≡]◊', '+≡#▰'],
+  2: ['oc∩∪', 'o⊙8∞', '8&⊙∞'],
+  3: ['vx/\\', 'xX<>', 'XV+x'],
+  4: ['nu/\\', 'mwnu', 'MWmw'],
+  5: ['()cu', 'Ccnu', 'UOCn'],
+  6: ['sz/\\', 'szSZ', 'SZ≋⌁']
+});
+
+function readableSurfaceGlyph(family, type, lit, spec, x, y, z, nx, ny, nz) {
+  family ||= type === 9 ? 2 : type === 1 ? 4 : type === 6 ? 5 : type === 4 ? 6 : 1;
+  const alphabet = CHARACTER_ALPHABETS[family] || CHARACTER_ALPHABETS[1];
+  const projectedY = ny * TILT_Y - nz * LIFT_Z;
+  const direction = Math.abs(nx) > Math.abs(projectedY) * 1.5 ? 0
+    : Math.abs(projectedY) > Math.abs(nx) * 1.5 ? 1 : nx * projectedY > 0 ? 2 : 3;
+  // Every tone has several substantial strokes, including in shadow. Brightness
+  // changes the weave/plate density; normals turn its direction. No low-coverage
+  // dots, commas or braille cells can collapse a whole character into speckles.
+  const tone = lit + (family === 1 ? spec * .06 : 0) < .54 ? 0 : lit < .8 ? 1 : 2;
+  // Anchor the texture to 3D surface patches, not the sample-grid indices or
+  // elapsed time, so screen movement and screen LOD never reshuffle its weave.
+  const patch = Math.floor(x * 1.25) + Math.floor(y * .7 + z * 1.25) * 3;
+  return alphabet[tone][(patch + direction) & 3];
+}
+
+function readableSurfaceSize(cellScreenSize, sizeBias, isSil) {
+  return Math.max(1.55, cellScreenSize * compactSurfaceScale(sizeBias, isSil));
 }
 
 function surfaceRuns(buffer) {
@@ -138,6 +162,7 @@ export class Ascii3DBuffer {
       this.noise = new Float32Array(len);
       this.sz = new Float32Array(len);
       this.surfaceStyle = new Uint8Array(len);
+      this.surfaceMaterial = new Uint8Array(len);
     }
     this.cols = cols;
     this.rows = rows;
@@ -156,6 +181,7 @@ export class Ascii3DBuffer {
     this.mat.fill(0, 0, len);
     this.sz.fill(1.0, 0, len);
     this.surfaceStyle.fill(0, 0, len);
+    this.surfaceMaterial.fill(0, 0, len);
   }
 
   _mz(z) {
@@ -196,6 +222,7 @@ export class Ascii3DBuffer {
     this.noise[idx] = nJitter;
     this.sz[idx] = mat.sizeBias || 1.0;
     this.surfaceStyle[idx] = mat.surfaceStyle || 0;
+    this.surfaceMaterial[idx] = mat.surfaceMaterial || 0;
   }
 
   /**
@@ -822,7 +849,10 @@ export class Ascii3DBuffer {
         }
 
         let ch;
-        if (stoneSeam && lit < 0.75) {
+        if (this.surfaceStyle[idx] === 1) {
+          ch = readableSurfaceGlyph(this.surfaceMaterial[idx], matType, lit, spec,
+            this.wx[idx], this.wy[idx], this.wz[idx], nx, ny, nz);
+        } else if (stoneSeam && lit < 0.75) {
           ch = Math.abs(worldHitZ % 7) < 1.8 ? '═' : '─';
         } else if (isSil && !isRefl && matType !== 5 && matType !== 8 && lit > 0.28 && lit < 0.86) {
           const gx = (tR > 1e8 ? 1 : 0) - (tL > 1e8 ? 1 : 0);
@@ -831,8 +861,6 @@ export class Ascii3DBuffer {
           else if (Math.abs(gy) > Math.abs(gx)) ch = lit > 0.58 ? '═' : '─';
           else if (gx !== 0 && gy !== 0) ch = gx * gy > 0 ? '╱' : '╲';
           else ch = '◦';
-        } else if (this.surfaceStyle[idx] === 1) {
-          ch = compactSurfaceGlyph(matType, lit, spec, px, py);
         } else if (matType === 9) {
           const link = (px + (py & 1)) & 1;
           ch = lit < .38 ? '∷' : lit < .64 ? (link ? '◦' : '∘') : (link ? '⠶' : '⊙');
@@ -903,7 +931,8 @@ export class Ascii3DBuffer {
         if (this.surfaceStyle[idx] === 1) {
           // Keep adjacent armor samples touching and above the renderer cutoff;
           // bright sword edges no longer become oversized disconnected stars.
-          drawSize = Math.max(.86, cellScreenSize * compactSurfaceScale(this.sz[idx], isSil));
+          drawSize = isRefl ? Math.max(.86, cellScreenSize * compactSurfaceScale(this.sz[idx], isSil))
+            : readableSurfaceSize(cellScreenSize, this.sz[idx], isSil);
         } else if (enableMultiSize && !isRefl) {
           const hSize = hash3(Math.round(worldHitX * 0.7), Math.round(worldHitY * 0.7), Math.round(worldHitZ * 0.7));
           let sMult = (this.sz[idx] || 1.0) * lerp(0.84, 1.18, hSize);
@@ -1008,7 +1037,10 @@ export class Ascii3DBuffer {
         }
 
         let ch;
-        if (stoneSeam && lit < 0.75) {
+        if (this.surfaceStyle[idx] === 1) {
+          ch = readableSurfaceGlyph(this.surfaceMaterial[idx], matType, lit, spec,
+            this.wx[idx], this.wy[idx], this.wz[idx], nx, ny, nz);
+        } else if (stoneSeam && lit < 0.75) {
           ch = Math.abs(worldHitZ % 7) < 1.8 ? '═' : '─';
         } else if (isSil && !isRefl && matType !== 5 && matType !== 8 && lit > 0.28 && lit < 0.84) {
           const gx = (tR > 1e8 ? 1 : 0) - (tL > 1e8 ? 1 : 0);
@@ -1017,8 +1049,6 @@ export class Ascii3DBuffer {
           else if (Math.abs(gy) > Math.abs(gx)) ch = lit > 0.58 ? '═' : '─';
           else if (gx !== 0 && gy !== 0) ch = gx * gy > 0 ? '╱' : '╲';
           else ch = '◦';
-        } else if (this.surfaceStyle[idx] === 1) {
-          ch = compactSurfaceGlyph(matType, lit, spec, px, py);
         } else if (matType === 5) {
           const leafRamp = '·∙\';:❧♧☘♣';
           const ci = Math.min(leafRamp.length - 1, Math.max(0, Math.floor(lit * leafRamp.length)));
@@ -1074,6 +1104,7 @@ export class Ascii3DBuffer {
           isSil,
           sMult: multiS,
           surfaceStyle: this.surfaceStyle[idx],
+          surfaceMaterial: this.surfaceMaterial[idx],
           glow: emissive > 0.65
         });
       }
@@ -1145,7 +1176,8 @@ export function flushBakedStaticCells(
         anchorY + (c.ly - (worldTiltY === 1.0 ? zLiftAnchor : 0)) / worldTiltY,
         worldTiltY === 1.0 ? 0 : anchorZ
       ),
-      c.surfaceStyle === 1 ? Math.max(.86, cellScreenSize * c.sMult) : cellScreenSize * (c.sMult || 1.0),
+      c.surfaceStyle === 1 ? (isRefl ? Math.max(.86, cellScreenSize * c.sMult)
+        : Math.max(1.55, cellScreenSize * c.sMult)) : cellScreenSize * (c.sMult || 1.0),
       c.ch,
       clamp(fogColor ? lerp(rOut, fogColor[0], fogAmt) : rOut, 0, 1),
       clamp(fogColor ? lerp(gOut, fogColor[1], fogAmt) : gOut, 0, 1),

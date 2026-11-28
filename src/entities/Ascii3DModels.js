@@ -1,4 +1,4 @@
-import { Ascii3DBuffer, rotZ, clamp, lerp } from '../engine/Ascii3DRasterizer.js';
+import { Ascii3DBuffer, CHARACTER_SURFACE_MATERIALS, rotZ, clamp, lerp } from '../engine/Ascii3DRasterizer.js';
 
 const sharedBuf = new Ascii3DBuffer(64, 64, 110, 110, false);
 const animationBuffers = new Map();
@@ -113,12 +113,22 @@ export function emitPureAscii3DSprite({
   const screenScale = Math.abs(toScreenX(worldX + 1) - toScreenX(worldX));
   const detail = Number.isFinite(surfaceDetail) ? clamp(surfaceDetail, 0, 1) : 0;
   if (detail > 0) {
-    // Extra sampling is explicit: a rider can use fine armor cells without making
-    // every horse, boss or distant NPC pay for the same resolution. Respect the
-    // renderer's subpixel glyph cutoff, including at low quality / distant zoom.
     const pixelSpan = worldSpan * screenScale;
-    cols = Math.max(cols, Math.min(Math.round(cols * (1 + detail * .4)), Math.floor(pixelSpan * 1.92 / 1.02)));
-    rows = Math.max(rows, Math.min(Math.round(rows * (1 + detail * .7)), Math.floor(pixelSpan / .56)));
+    if (isReflection) {
+      // Reflections retain their existing sampling and small distorted marks.
+      cols = Math.max(cols, Math.min(Math.round(cols * (1 + detail * .4)), Math.floor(pixelSpan * 1.92 / 1.02)));
+      rows = Math.max(rows, Math.min(Math.round(rows * (1 + detail * .7)), Math.floor(pixelSpan / .56)));
+    } else {
+      // A one-pixel font cannot distinguish a ring, a plate edge and a comma.
+      // Spend the detail budget on readable ~2.3px characters first, then add
+      // actual surface samples as zoom increases. The previous raster cap stays.
+      const maxCols = Math.round(cols * (1 + detail * .4));
+      const maxRows = Math.round(rows * (1 + detail * .7));
+      const targetHeight = lerp(2.65, Math.min(3.3, 1.65 + screenScale * .45), detail);
+      cols = Math.min(maxCols, Math.max(24, Math.floor(pixelSpan * 1.92 / targetHeight)));
+      const glyphHeight = pixelSpan / cols * 1.92;
+      rows = Math.min(maxRows, Math.max(24, Math.floor(pixelSpan / (glyphHeight * .72))));
+    }
   }
   cellScreenSize = worldSpan / cols * 1.92 * screenScale;
   let buffer = sharedBuf;
@@ -330,8 +340,14 @@ export function buildHeroKnight3D(
     // The horse uses several of the same colors, so never mutate shared mats or
     // make a material family globally denser merely to improve the protagonist.
     const riderMaterials = new Map();
+    const surfaceFamilies = new Map([
+      [links, mail ? 'mail' : 'plate'], [leather, 'leather'], [inset, 'leather'],
+      [capeDark, 'cloth'], [capeBright, 'cloth'], [cloth, 'cloth'],
+      [skin, 'face'], [skinLight, 'face'], [eye, 'face'], [hair, 'hair']
+    ]);
     const riderMaterial = material => {
-      if (!riderMaterials.has(material)) riderMaterials.set(material, { ...material, surfaceStyle: 1 });
+      if (!riderMaterials.has(material)) riderMaterials.set(material, { ...material, surfaceStyle: 1,
+        surfaceMaterial: CHARACTER_SURFACE_MATERIALS[surfaceFamilies.get(material) || 'plate'] });
       return riderMaterials.get(material);
     };
     const riderBuf = {

@@ -12,6 +12,7 @@ import { configureBoss, getBossCombatProfile, advanceBossPhase, bossSpecialCoold
 import { WORLD_SIZE, createRng } from './WorldSketchMap.js';
 import { WeatherSystem } from './WeatherSystem.js';
 import { emitAmbientLife } from './AmbientLife.js';
+import { buildLagoonSurface, emitLagoonSurface } from './LagoonSurface.js';
 import { WORLD_TILT_Y, LIFT_Z } from '../engine/Ascii3DRasterizer.js';
 import {
   ArpgBuild,
@@ -31,6 +32,7 @@ import {
   buildFortressGate3D,
   buildTree3D,
   buildBoulder3D,
+  buildLagoonBank3D,
   buildBridge3D,
   buildPillar3D,
   buildDestructible3D,
@@ -64,8 +66,6 @@ function hashInt(ix, iy) {
 
 const GRASS_BLADES = ['/', '\\', '|', "'", ',', '.', '^', ';', 'v', '`'];
 const WATER_RIPPLES = '~-_=.:≈';
-const MOON_CHARS = '@#%*=+~-:.';
-const CLOUD_CHARS = '.:,;+*~';
 
 export class WorldEngine {
   constructor(worldMap, archetypeId = 'knight') {
@@ -247,16 +247,69 @@ export class WorldEngine {
   }
 
   _buildAutumnCliffs() {
-    const mx = this.worldMap.mirrorLakeX;
-    const my = this.worldMap.mirrorLakeY;
-    return [
-      { x: mx - 250, y: my - 90, rx: 72, ry: 120, autumn: true },
-      { x: mx - 220, y: my + 85, rx: 64, ry: 78, autumn: true },
-      { x: mx + 245, y: my - 80, rx: 76, ry: 125, autumn: true },
-      { x: mx + 225, y: my + 95, rx: 68, ry: 85, autumn: true },
-      { x: mx - 135, y: my - 125, rx: 42, ry: 28, autumn: false },
-      { x: mx + 140, y: my - 122, rx: 44, ry: 28, autumn: false }
-    ];
+    const map = this.worldMap, mx = map.mirrorLakeX, my = map.mirrorLakeY;
+    if (map.isDungeon) return [];
+    const banks = [];
+    // The lake outline is noisy and seed-dependent. Find its real dry edge
+    // instead of covering it with six huge fixed rectangular cliff volumes.
+    const shoreAt = angle => {
+      const dx = Math.cos(angle) * 240, dy = Math.sin(angle) * 145;
+      let lo = .55, hi = lo;
+      if (!map.isWater(mx + dx * lo, my + dy * lo)) return null;
+      while (hi < 1.42 && map.isWater(mx + dx * hi, my + dy * hi)) { lo = hi; hi += .035; }
+      if (hi >= 1.42) return null;
+      for (let j = 0; j < 9; j++) {
+        const mid = (lo + hi) * .5;
+        if (map.isWater(mx + dx * mid, my + dy * mid)) lo = mid; else hi = mid;
+      }
+      const length = Math.hypot(dx, dy);
+      return { x: mx + dx * hi, y: my + dy * hi, nx: dx / length, ny: dy / length };
+    };
+    const sectors = [[3.68, .56], [2.58, .46], [-.50, .58], [.61, .48], [-2.15, .23], [-.96, .23]];
+    for (let group = 0; group < sectors.length; group++) {
+      const [angle, arc] = sectors[group], stones = [];
+      const count = group < 4 ? 7 : 4;
+      // Hashes do not consume the gameplay RNG; existing encounters and drops
+      // keep precisely the same random stream as the former static metadata.
+      const noise = n => hashInt((map.seed | 0) + group * 71, n * 37 + 19);
+      for (let i = 0; i < count; i++) {
+        const a = angle + ((i + .5) / count - .5) * arc + (noise(i * 7) - .5) * .06;
+        const edge = shoreAt(a);
+        if (!edge) continue;
+        const cobble = i % 3 === 1;
+        const rx = cobble ? 5 + noise(i * 7 + 1) * 4 : 12 + noise(i * 7 + 1) * 9;
+        const ry = rx * (.63 + noise(i * 7 + 2) * .30);
+        const offset = 3 + rx * .42 + noise(i * 7 + 3) * 7;
+        const x = edge.x + edge.nx * offset, y = edge.y + edge.ny * offset;
+        const yaw = a + Math.PI * .5 + (noise(i * 7 + 4) - .5) * .7;
+        // Keep the full decorative footprint clear of the route and bridge.
+        const radius = Math.max(rx, ry);
+        const footprint = [[x, y], [x - radius, y], [x + radius, y], [x, y - radius], [x, y + radius]];
+        if (map.isWater(x, y) || footprint.some(([px, py]) => map.isOnBridge(px, py) || map.getRoadFactor(px, py) > .32)) continue;
+        stones.push({ x, y, groundZ: map.getTerrainZ(x, y), rx, ry,
+          rz: cobble ? 2.4 + noise(i * 7 + 5) * 1.8 : 5 + noise(i * 7 + 5) * 5,
+          yaw, tone: Math.floor(noise(i * 7 + 6) * 4), cobble, moss: !cobble && i % 4 === 2 });
+      }
+      if (!stones.length) continue;
+      const x = (Math.min(...stones.map(s => s.x - s.rx)) + Math.max(...stones.map(s => s.x + s.rx))) * .5;
+      const y = (Math.min(...stones.map(s => s.y - s.ry)) + Math.max(...stones.map(s => s.y + s.ry))) * .5;
+      const z = map.getTerrainZ(x, y);
+      let rx = 0, ry = 0, spanY = 0;
+      for (const s of stones) {
+        s.x -= x; s.y -= y;
+        const radius = Math.max(s.rx, s.ry);
+        rx = Math.max(rx, Math.abs(s.x) + radius);
+        ry = Math.max(ry, Math.abs(s.y) + radius);
+        const low = s.groundZ - z - s.rz * .38, high = s.groundZ - z + s.rz * 1.62;
+        const top = (s.y - radius) * WORLD_TILT_Y - high * LIFT_Z;
+        const bottom = (s.y + radius) * WORLD_TILT_Y - low * LIFT_Z;
+        const reflectedTop = (s.y - radius) * WORLD_TILT_Y + (s.groundZ - s.rz * .38) * .86 * LIFT_Z;
+        const reflectedBottom = (s.y + radius) * WORLD_TILT_Y + (s.groundZ + s.rz * 1.62) * .86 * LIFT_Z;
+        spanY = Math.max(spanY, -top / .70, bottom / .26, -reflectedTop / .22, reflectedBottom / .74);
+      }
+      banks.push({ x, y, z, rx, ry, spanY: Math.max(72, spanY + 8), stones });
+    }
+    return banks;
   }
 
   _buildWaterfallParticles(count) {
@@ -2392,9 +2445,7 @@ export class WorldEngine {
       _outWarm = warm;
     };
 
-    // 1. BLACK MIRROR WATER: Reflected Full Moon + Moonlight Shimmer Path + Clouds + Shoreline Ripples
-    this._emitReflectedMoonAndClouds(renderer, minX, maxX, minY, maxY, toScreenX, toScreenY, gScale, elapsed, cam.zoom);
-
+    // 1. Water surface and world-space reflections.
     const wStep = 11.5;
     const wx0 = Math.floor(Math.max((-WORLD_SIZE * .498), minX) / wStep);
     const wx1 = Math.ceil(Math.min(WORLD_SIZE * .498, maxX) / wStep);
@@ -2502,27 +2553,29 @@ export class WorldEngine {
     }
 
     for (const c of this.autumnCliffs) {
-      if (c.x < minX - 110 || c.x > maxX + 110 || c.y < minY - 110 || c.y > maxY + 140) continue;
-      const g = scaledProp(clamp(Math.round(c.rx * 0.34), 14, 26), clamp(Math.round(c.ry * 0.34), 14, 28), 4.6);
+      if (c.x + c.rx < minX || c.x - c.rx > maxX || c.y + c.ry + c.spanY < minY || c.y - c.ry > maxY) continue;
+      const g = scaledProp(clamp(Math.round(c.rx * .85), 26, 52), clamp(Math.round(c.spanY * .35), 26, 44), 3.2);
+      const rippleMargin = 3.6 / cam.zoom;
       emitPureAscii3DProp({
         renderer,
         toScreenX,
         toScreenY,
         worldX: c.x,
-        worldY: c.y + 85,
+        worldY: c.y,
         worldTiltY: WORLD_TILT_Y,
         cols: g.cols,
         rows: g.rows,
-        worldSpanX: c.rx * 2.2,
-        worldSpanY: c.ry * 2.6,
+        worldSpanX: c.rx * 2.16,
+        worldSpanY: c.spanY,
         cellScreenSize: g.cellScreenSize,
-        alphaMult: 0.46,
+        alphaMult: 0.25,
         isReflection: true,
-        mirrorClipCheck: (rx, ry) => this.worldMap.isRenderWater(rx, ry),
+        mirrorClipCheck: (rx, ry) => this.worldMap.isRenderWater(rx, ry) &&
+          this.worldMap.isRenderWater(rx - rippleMargin, ry) && this.worldMap.isRenderWater(rx + rippleMargin, ry),
         lanternPos: lp,
         elapsed,
-        cacheKey: `ac_r_${c.x}_${c.y}_${lodTier}`,
-        buildProp: (buf) => buildBoulder3D(buf, c.rx, c.ry * 0.65, false, c.autumn)
+        cacheKey: `lagoon_bank_r_${c.x}_${c.y}_${lodTier}`,
+        buildProp: (buf) => buildLagoonBank3D(buf, c)
       });
     }
 
@@ -2763,6 +2816,9 @@ export class WorldEngine {
           })
       });
     }
+
+    // Floating leaves sit above reflections and below real banks and vegetation.
+    this._emitLakeSurfaceDetails(renderer, minX, maxX, minY, maxY, toScreenX, toScreenY, gScale, elapsed);
 
     // The cached symbol field handles terrain on both WebGL and Canvas2D.
     if (!renderer.setTerrain) {
@@ -3078,8 +3134,19 @@ export class WorldEngine {
     }
 
     for (const c of this.autumnCliffs) {
-      if (c.x < castMinX - 110 || c.x > castMaxX + 110 || c.y < castMinY - 120 || c.y > castMaxY + 120) continue;
-      emitBoulder3DProp(c.x, c.y, c.rx, c.ry, false, c.autumn, 'ac');
+      if (c.x + c.rx < castMinX || c.x - c.rx > castMaxX || c.y + c.ry < castMinY || c.y - c.ry - c.spanY > castMaxY) continue;
+      const g = scaledProp(clamp(Math.round(c.rx * 1.05), 30, 60), clamp(Math.round(c.spanY * .46), 30, 52), 3.2);
+      emitPureAscii3DProp({
+        renderer, toScreenX, toScreenY,
+        worldX: c.x, worldY: c.y, worldZ: c.z,
+        worldTiltY: WORLD_TILT_Y,
+        cols: g.cols, rows: g.rows,
+        worldSpanX: c.rx * 2.16, worldSpanY: c.spanY,
+        cellScreenSize: g.cellScreenSize,
+        alphaMult: .97, lanternPos: lp, elapsed,
+        cacheKey: `lagoon_bank_${c.x}_${c.y}_${lodTier}`,
+        buildProp: buf => buildLagoonBank3D(buf, c)
+      });
     }
 
     for (const b of this.boulders) {
@@ -3649,189 +3716,14 @@ export class WorldEngine {
     this.weatherSystem.drawSky(renderer, { cam, toScreenX, toScreenY, gScale });
   }
 
-  _emitReflectedMoonAndClouds(renderer, minX, maxX, minY, maxY, toScreenX, toScreenY, gScale, elapsed, camZoom = 1.38) {
-    const lakeLod = clamp(camZoom / 1.15, 0.46, 1.0);
-    const stepMul = 1 / lakeLod;
-    const sizeBoost = Math.sqrt(stepMul);
-
-    // 1. Subtle Drifting Night Clouds in Plunge Pool (north glade water)
-    const px = this.worldMap.plungePoolX;
-    const py = this.worldMap.plungePoolY + 12;
-    if (px + 170 >= minX && px - 170 <= maxX && py + 130 >= minY && py - 130 <= maxY) {
-      const pStep = 6.5 * stepMul;
-      for (let cy = -65; cy <= 65; cy += pStep) {
-        const wy = py + cy;
-        const rippleX = Math.sin(wy * 0.24 + elapsed * 2.3) * 1.8;
-        for (let cx = -110; cx <= 110; cx += pStep) {
-          const wx = px + cx;
-          if (!this.worldMap.isRenderWater(wx, wy)) continue;
-          const n =
-            Math.sin((wx + elapsed * 6.5) * 0.025 + Math.cos(wy * 0.03)) * 0.52 +
-            Math.cos((wx - elapsed * 4.5) * 0.048 - wy * 0.026) * 0.48;
-          if (n < 0.16) continue;
-          const env = clamp(1 - Math.hypot(cx * 0.72, cy) / 96, 0, 1);
-          if (env <= 0.08) continue;
-          const d = clamp((n - 0.16) * env, 0, 1);
-          const ch = CLOUD_CHARS[Math.floor(d * CLOUD_CHARS.length * 1.6) % CLOUD_CHARS.length];
-          renderer.drawGlyph(toScreenX(wx + rippleX), toScreenY(wy), 5.6 * gScale * sizeBoost, ch, 0.56, 0.68, 0.84, d * 0.34, false);
-        }
-      }
-    }
-
-    // 2. Mirror Lake: Volumetric Moonlit Night Clouds + Cratered Full Moon + Lunar Corona + Shimmer Path
-    const mx = this.worldMap.mirrorLakeX;
-    const my = this.worldMap.mirrorLakeY + 16;
-    const radius = 68;
-    if (mx + 290 < minX || mx - 290 > maxX || my + 240 < minY || my - 240 > maxY) return;
-
-    // Soft Silver-Blue Atmospheric Lunar Halo / Corona Ring in Dark Water
-    for (let ring = 0; ring < 3; ring++) {
-      const rHalo = radius + 7 + ring * 13;
-      const pts = Math.max(18, Math.round((32 + ring * 10) * lakeLod));
-      const pulse = 0.85 + 0.15 * Math.sin(elapsed * 1.9 + ring);
-      for (let i = 0; i < pts; i++) {
-        const a = (i / pts) * Math.PI * 2 + elapsed * (ring % 2 === 0 ? 0.04 : -0.03);
-        const hx = mx + Math.cos(a) * rHalo + Math.sin(my + Math.sin(a) * rHalo * 0.25 + elapsed * 2.5) * 1.8;
-        const hy = my + Math.sin(a) * rHalo;
-        if (!this.worldMap.isRenderWater(hx, hy)) continue;
-        const ch = ring === 0 ? '+' : ring === 1 ? '*' : '.';
-        renderer.drawGlyph(
-          toScreenX(hx),
-          toScreenY(hy),
-          (6.2 - ring * 0.8) * gScale * sizeBoost,
-          ch,
-          0.62,
-          0.74,
-          0.94,
-          (0.28 - ring * 0.075) * pulse,
-          ring === 0
-        );
-      }
-    }
-
-    // Volumetric Multi-Octave Moonlight Clouds (Bright Silver Tops facing Moon, Cool Slate Undersides)
-    const cloudStep = 5.2 * stepMul;
-    for (let cy = -112; cy <= 108; cy += cloudStep) {
-      const wy = my + cy;
-      const scanWave = Math.sin(wy * 0.21 + elapsed * 2.15) * 2.4;
-      for (let cx = -235; cx <= 215; cx += cloudStep) {
-        const wx = mx + cx;
-        if (!this.worldMap.isRenderWater(wx, wy)) continue;
-
-        const wDx = wx + elapsed * 7.2;
-        const oct1 = Math.sin(wDx * 0.019 + Math.cos(wy * 0.027)) * 0.5;
-        const oct2 = Math.cos((wx - elapsed * 4.4) * 0.041 - wy * 0.025) * 0.34;
-        const oct3 = Math.sin((wx + elapsed * 10.5) * 0.078 + wy * 0.055) * 0.16;
-        const density = oct1 + oct2 + oct3;
-        if (density < 0.04) continue;
-
-        const env = clamp(1 - Math.hypot(cx * 0.52, cy * 0.88) / 155, 0, 1);
-        if (env <= 0.04) continue;
-
-        const distMoon = Math.hypot(cx, cy);
-        const moonRimLit = clamp(1 - Math.abs(distMoon - (radius + 26)) / 92, 0, 1);
-        const discClear = distMoon < radius - 4 ? 0.16 : distMoon < radius + 12 ? 0.58 : 1.0;
-        const dense = clamp((density - 0.04) * env * discClear * 1.45, 0, 1);
-        if (dense < 0.06) continue;
-
-        const crestLight = clamp(0.35 + moonRimLit * 0.62 + (-oct2) * 0.25, 0.2, 1.0);
-        const ch = dense > 0.62 ? (crestLight > 0.7 ? '*' : '+') : CLOUD_CHARS[Math.floor(dense * CLOUD_CHARS.length) % CLOUD_CHARS.length];
-        renderer.drawGlyph(
-          toScreenX(wx + scanWave),
-          toScreenY(wy),
-          (5.4 + dense * 1.4) * gScale * sizeBoost,
-          ch,
-          0.42 + crestLight * 0.44,
-          0.5 + crestLight * 0.4,
-          0.66 + crestLight * 0.32,
-          clamp(dense * 0.46, 0.06, 0.48),
-          moonRimLit > 0.65 && dense > 0.55
-        );
-      }
-    }
-
-    // Hyper-Detailed Cratered Moon (Mare Basins, Crater Rims, Spherical Limb Shading & Ripple Scanlines)
-    const mStep = 3.9 * stepMul;
-    const craters = [
-      { cx: -22, cy: -18, r: 15, rim: 0.26 },
-      { cx: 24, cy: -10, r: 12, rim: 0.24 },
-      { cx: -8, cy: 26, r: 18, rim: 0.32 },
-      { cx: 16, cy: 22, r: 9, rim: 0.2 }
-    ];
-    for (let dy = -radius; dy <= radius; dy += mStep) {
-      const wy = my + dy;
-      const ripple = Math.sin(wy * 0.29 + elapsed * 3.1) * (1.4 + Math.max(0, dy / radius) * 2.1);
-      for (let dx = -radius; dx <= radius; dx += mStep) {
-        const d = Math.hypot(dx, dy);
-        if (d > radius) continue;
-        const wx = mx + dx;
-        if (!this.worldMap.isRenderWater(wx, wy)) continue;
-
-        const nx = dx / radius;
-        const ny = dy / radius;
-        const nz = Math.sqrt(Math.max(0, 1 - nx * nx - ny * ny));
-        const sphereLight = clamp(0.46 + nz * 0.56 - nx * 0.14 - ny * 0.1, 0.15, 1.0);
-
-        const mare =
-          Math.sin(dx * 0.075 + 1.2) * Math.cos(dy * 0.09 - 0.8) * 0.26 +
-          Math.sin(dx * 0.14 - dy * 0.11) * 0.12;
-        let craterMod = 0;
-        for (let ci = 0; ci < craters.length; ci++) {
-          const cr = craters[ci];
-          const dc = Math.hypot(dx - cr.cx, dy - cr.cy);
-          if (dc < cr.r) {
-            const rt = dc / cr.r;
-            craterMod += rt > 0.72 ? cr.rim : -0.22 * (1 - rt);
-          }
-        }
-        const shade = clamp(sphereLight + mare + craterMod, 0.12, 1.0);
-        const charIdx = Math.floor((1 - shade) * MOON_CHARS.length) % MOON_CHARS.length;
-        const ch = MOON_CHARS[charIdx];
-        renderer.drawGlyph(
-          toScreenX(wx + ripple),
-          toScreenY(wy),
-          4.9 * gScale * sizeBoost,
-          ch,
-          0.78 + shade * 0.22,
-          0.84 + shade * 0.16,
-          0.92 + shade * 0.08,
-          clamp(0.32 + shade * 0.62, 0.28, 0.96),
-          shade > 0.84
-        );
-      }
-    }
-
-    // Broken Shimmering Moonlight Column Across South Water Ripples
-    const shStepY = 5.5 * stepMul;
-    const shStepX = 6.2 * stepMul;
-    for (let yOff = radius + 5; yOff < radius + 78; yOff += shStepY) {
-      const wy = my + yOff;
-      const falloff = 1 - (yOff - radius) / 78;
-      const bandWidth = (42 - falloff * 14) * falloff + 6;
-      const rowSway = Math.sin(wy * 0.34 + elapsed * 3.6) * (3.5 + (1 - falloff) * 4);
-      for (let sx = -bandWidth; sx <= bandWidth; sx += shStepX) {
-        const wx = mx + sx + rowSway;
-        if (!this.worldMap.isRenderWater(wx, wy)) continue;
-        const h = hashInt(Math.round(sx / 6), Math.round(yOff / 5));
-        if (h < 0.28) continue;
-        const core = 1 - Math.abs(sx) / Math.max(1, bandWidth);
-        const shimmer = 0.55 + 0.45 * Math.sin(elapsed * 4.5 + yOff * 0.25 + h * 6);
-        const ch = core > 0.65 && h > 0.7 ? '=' : core > 0.4 ? '-' : '~';
-        renderer.drawGlyph(
-          toScreenX(wx),
-          toScreenY(wy),
-          (5.2 + core * 1.4) * gScale * sizeBoost,
-          ch,
-          0.76 + core * 0.22,
-          0.86 + core * 0.14,
-          0.98,
-          clamp(falloff * core * shimmer * 0.68, 0.06, 0.72),
-          core > 0.72 && shimmer > 0.8
-        );
-      }
-    }
+  _emitLakeSurfaceDetails(renderer, minX, maxX, minY, maxY, toScreenX, toScreenY, gScale, elapsed) {
+    const mx = this.worldMap.mirrorLakeX, my = this.worldMap.mirrorLakeY;
+    if (this.worldMap.isDungeon || mx + 460 < minX || mx - 460 > maxX || my + 300 < minY || my - 300 > maxY) return;
+    this._lagoonSurfaceCache ||= buildLagoonSurface(this.worldMap);
+    emitLagoonSurface(renderer, this._lagoonSurfaceCache, { minX, maxX, minY, maxY,
+      toScreenX, toScreenY, gScale, elapsed, quality: this.quality,
+      rain: this.weatherSystem.state.rain });
   }
-
   _emitWaterfallAscii(renderer, cx, topY, botY, width, elapsed, lp, toScreenX, toScreenY, gScale) {
     const span = Math.abs(botY - topY), top = Math.min(topY, botY), bottom = Math.max(topY, botY);
     // Fine, continuous strands. Variation follows the falling water rather
