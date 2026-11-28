@@ -1,4 +1,5 @@
 import { DENSITY_RAMP } from './PureAsciiEngine.js';
+import { SUN_DIRECTION } from './DirectionalLight.js';
 
 // Sharper ~33° acute oblique projection: dramatic depth relief & visible distant horizons!
 export const WORLD_TILT_Y = 0.62;
@@ -9,10 +10,8 @@ export const LIFT_Z = 0.92;
 const RAY_DY = -0.838671;
 const RAY_DZ = -0.544639;
 
-// Pre-normalized moonlight vector coming from upper-north-east slightly behind/above
-const MOON_LX = -0.44;
-const MOON_LY = -0.52;
-const MOON_LZ = 0.73;
+// CPU material shading and the GPU shadow camera share one world-space sun.
+const [MOON_LX, MOON_LY, MOON_LZ] = SUN_DIRECTION;
 
 export function clamp(v, min, max) {
   return Math.max(min, Math.min(max, v));
@@ -22,9 +21,44 @@ export function lerp(a, b, t) {
   return a + (b - a) * t;
 }
 
+// Half-size of the actual sampled surface patch, independent of screen zoom or font size.
+// Invert the oblique projection on its tangent plane; grazing faces are bounded to
+// avoid an almost edge-on normal expanding a single sample across the shadow atlas.
+export function surfaceCellFootprint(stepX, stepY, nx = 0, ny = 0, nz = 1) {
+  const denominator = Math.max(.18, Math.abs(ny * LIFT_Z + nz * TILT_Y));
+  const horizontal = Math.abs(stepX) * Math.hypot(1, nx * LIFT_Z / denominator, nx * TILT_Y / denominator);
+  const vertical = Math.abs(stepY) * Math.hypot(ny, nz) / denominator;
+  return clamp(Math.max(horizontal, vertical) * .62, .35, 8);
+}
+
 function hash3(x, y, z) {
   const n = Math.sin(x * 12.9898 + y * 78.233 + z * 37.719) * 43758.5453;
   return n - Math.floor(n);
+}
+
+function surfaceRuns(buffer) {
+  const runs = [];
+  for (let y = 0; y < buffer.rows; y++) {
+    let start = -1;
+    for (let x = 0; x <= buffer.cols; x++) {
+      const occupied = x < buffer.cols && buffer.depth[y * buffer.cols + x] < 1e8;
+      if (occupied && start < 0) start = x;
+      if (!occupied && start >= 0) {
+        runs.push([buffer.originX + (start + x) * .5 * buffer.stepX,
+          buffer.originY + (y + .5) * buffer.stepY, (x - start) * buffer.stepX, buffer.stepY]);
+        start = -1;
+      }
+    }
+  }
+  return runs;
+}
+
+function drawSurfaceMask(runs, renderer, toScreenX, toScreenY, x, y, z, tilt, alpha) {
+  if (!renderer.drawOccluder) return;
+  const scale = Math.abs(toScreenX(x + 1) - toScreenX(x));
+  for (const r of runs) renderer.drawOccluder(toScreenX(x + r[0]),
+    toScreenY(y + (r[1] - (tilt === 1 ? z * LIFT_Z : 0)) / tilt, tilt === 1 ? 0 : z),
+    r[2] * scale * 1.01, r[3] * scale * 1.04, alpha);
 }
 
 /** Rotate local point/vector around Z axis by `yaw` radians (0 = +X East, +PI/2 = +Y South). */
@@ -621,8 +655,13 @@ export class Ascii3DBuffer {
     const cols = this.cols;
     const rows = this.rows;
     const isRefl = this.mirrorZ;
+    const drawSurface = !isRefl && !glowMask && typeof renderer.drawLitGlyph === 'function'
+      ? renderer.drawLitGlyph.bind(renderer)
+      : (x,y,size,ch,r,g,b,a,additive) => renderer.drawGlyph(x,y,size,ch,r,g,b,a,additive);
     const zLiftAnchor = anchorZ * LIFT_Z;
     const edgeThresh = Math.max(this.stepX, this.stepY) * 1.85;
+
+    if (!isRefl) drawSurfaceMask(surfaceRuns(this), renderer, toScreenX, toScreenY, anchorX, anchorY, anchorZ, worldTiltY, Math.min(1, alphaMult + .025));
 
     for (let py = 0; py < rows; py++) {
       const ly = this.originY + (py + 0.5) * this.stepY;
@@ -643,7 +682,7 @@ export class Ascii3DBuffer {
         const worldHitZ = anchorZ + this.wz[idx];
 
         if (mirrorClipCheck) {
-          if (!mirrorClipCheck(anchorX + lxLocal, anchorY + ly)) continue;
+          if (!mirrorClipCheck(anchorX + lxLocal, anchorY + ly / worldTiltY)) continue;
         }
 
         const nx = this.nx[idx];
@@ -715,13 +754,13 @@ export class Ascii3DBuffer {
         // 4. Procedural 3D Material Detail (Clean Cohesive ASCII Symbols, NO noisy letter soup!)
         let stoneSeam = false;
         let lit = clamp(
-          0.22 +
+          0.28 +
             hemi * 0.14 +
             wrapM * (matType === 2 ? 0.58 : 0.54) +
             nDotM * 0.14 +
-            warmLight * 0.55 +
-            fresnel * (matType === 2 ? 0.36 : 0.28) +
-            spec * (matType === 2 ? 0.65 : matType === 6 ? 0.4 : 0.22) +
+            warmLight * 0.42 +
+            fresnel * (matType === 2 ? 0.12 : 0.06) +
+            spec * (matType === 2 ? 0.30 : matType === 6 ? 0.12 : 0.06) +
             emissive,
           0.24,
           1.0
@@ -765,46 +804,49 @@ export class Ascii3DBuffer {
 
         let ch;
         if (stoneSeam && lit < 0.75) {
-          ch = Math.abs(worldHitZ % 7) < 1.8 ? '═' : '≡';
+          ch = Math.abs(worldHitZ % 7) < 1.8 ? '═' : '─';
         } else if (isSil && !isRefl && matType !== 5 && matType !== 8 && lit > 0.28 && lit < 0.86) {
           const gx = (tR > 1e8 ? 1 : 0) - (tL > 1e8 ? 1 : 0);
           const gy = (tD > 1e8 ? 1 : 0) - (tU > 1e8 ? 1 : 0);
-          if (Math.abs(gx) > Math.abs(gy)) ch = '║';
-          else if (Math.abs(gy) > Math.abs(gx)) ch = lit > 0.58 ? '═' : '─'.replace('─', '-');
+          if (Math.abs(gx) > Math.abs(gy)) ch = '│';
+          else if (Math.abs(gy) > Math.abs(gx)) ch = lit > 0.58 ? '═' : '─';
           else if (gx !== 0 && gy !== 0) ch = gx * gy > 0 ? '╱' : '╲';
-          else ch = '◈';
+          else ch = '◦';
+        } else if (matType === 9) {
+          const link = (px + (py & 1)) & 1;
+          ch = lit < .38 ? '∷' : lit < .64 ? (link ? '◦' : '∘') : (link ? '⠶' : '⊙');
         } else if (matType === 2 && spec > 0.52) {
-          ch = spec > 0.82 ? '✦' : spec > 0.66 ? '◆' : '◈';
+          ch = spec > 0.82 ? '✧' : spec > 0.66 ? '▰' : '◦';
         } else if (matType === 2) {
-          const plateRamp = '·:░≡+†◊╬◈#%@✦';
+          const plateRamp = '·∙:∷◦▱≡⠶%✧';
           const ci = Math.min(plateRamp.length - 1, Math.max(0, Math.floor(lit * plateRamp.length)));
           ch = plateRamp[ci];
         } else if (matType === 3) {
-          const stoneRamp = '·,:░-≡=+▒▓#%@';
+          const stoneRamp = '·∙:∷─═+◦◇#';
           const ci = Math.min(stoneRamp.length - 1, Math.max(0, Math.floor(lit * stoneRamp.length)));
           ch = stoneRamp[ci];
         } else if (matType === 5) {
-          const leafRamp = '.,\';:^*+&%♣';
+          const leafRamp = '·∙\';:❧♧☘♣';
           const ci = Math.min(leafRamp.length - 1, Math.max(0, Math.floor(lit * leafRamp.length)));
           ch = leafRamp[ci];
         } else if (matType === 8) {
-          const barkRamp = '|!/:;#%▓';
+          const barkRamp = '│╵╱:∷╲▐▓';
           const ci = Math.min(barkRamp.length - 1, Math.max(0, Math.floor(lit * barkRamp.length)));
           ch = barkRamp[ci];
         } else if (matType === 4) {
-          const furRamp = '·:;∼≈+*ψ▒%▓@';
+          const furRamp = '·∙:;╱⌁∷⠶@';
           const ci = Math.min(furRamp.length - 1, Math.max(0, Math.floor(lit * furRamp.length)));
           ch = furRamp[ci];
         } else if (matType === 6) {
-          const boneRamp = '·:░≡+*◊#%@◆';
+          const boneRamp = '·∙:;()◦∘▱◆';
           const ci = Math.min(boneRamp.length - 1, Math.max(0, Math.floor(lit * boneRamp.length)));
           ch = boneRamp[ci];
         } else if (matType === 7) {
-          const scaleRamp = '·:^≈◊+*◈%◆@';
+          const scaleRamp = '·∙:∷⋄◇◊⟐◆';
           const ci = Math.min(scaleRamp.length - 1, Math.max(0, Math.floor(lit * scaleRamp.length)));
           ch = scaleRamp[ci];
         } else {
-          const clothRamp = '·:;∼≈░=+§¤▒*#%@';
+          const clothRamp = '·∙:∷╱╲⠶▱▓';
           const ci = Math.min(clothRamp.length - 1, Math.max(0, Math.floor(lit * clothRamp.length)));
           ch = clothRamp[ci];
         }
@@ -815,14 +857,14 @@ export class Ascii3DBuffer {
           : matType === 5 || matType === 8
             ? 0.84 + lit * 0.92
             : matType === 4
-              ? 0.44 + lit * 0.70
+              ? 0.50 + lit * 0.76
               : matType === 2
-                ? 0.44 + lit * 1.04
-                : 0.48 + lit * 0.92;
-        const silRim = isSil && !isRefl && matType !== 8 ? (matType === 5 ? 0.18 : rimColor ? 0.4 : 0.28) : 0;
-        let rOut = r * shadeBoost + warmLight * (matType === 5 ? 0.24 : 0.48) + (rimColor ? rimColor[0] * silRim : silRim * 0.85) + effSpec * 0.42;
-        let gOut = g * shadeBoost + warmLight * (matType === 5 ? 0.14 : 0.24) + (rimColor ? rimColor[1] * silRim : silRim * 0.92) + effSpec * 0.44;
-        let bOut = b * (shadeBoost + (isRefl ? 0.16 : 0)) - warmLight * 0.06 + (rimColor ? rimColor[2] * silRim : silRim) + effSpec * 0.48;
+                ? 0.50 + lit * 0.98
+                : 0.54 + lit * 0.92;
+        const silRim = isSil && !isRefl && matType !== 8 ? 0.055 : 0;
+        let rOut = r * shadeBoost + warmLight * 0.19 + (rimColor ? rimColor[0] * silRim : silRim * 0.85) + effSpec * 0.17;
+        let gOut = g * shadeBoost + warmLight * 0.12 + (rimColor ? rimColor[1] * silRim : silRim * 0.92) + effSpec * 0.15;
+        let bOut = b * (shadeBoost + (isRefl ? 0.10 : 0)) - warmLight * 0.025 + (rimColor ? rimColor[2] * silRim : silRim) + effSpec * 0.12;
 
         if (emissive > 0.45) {
           rOut = Math.max(rOut, r * (0.85 + emissive * 0.45));
@@ -855,7 +897,7 @@ export class Ascii3DBuffer {
           worldTiltY === 1.0 ? 0 : anchorZ
         );
 
-        renderer.drawGlyph(
+        drawSurface(
           sxScreen,
           syScreen,
           drawSize,
@@ -864,7 +906,11 @@ export class Ascii3DBuffer {
           clamp(gOut, 0, 1),
           clamp(bOut, 0, 1),
           alphaMult * fadeRefl,
-          glowMask || emissive > 0.65
+          // Opaque luminous materials must respect later surface masks. Bloom
+          // is extracted from their bright core; only explicit ghosts are additive.
+          glowMask,
+          worldHitX, worldHitY, worldHitZ, emissive,
+          surfaceCellFootprint(this.stepX, this.stepY, nx, ny, nz)
         );
       }
     }
@@ -909,7 +955,7 @@ export class Ascii3DBuffer {
         const matType = this.mat[idx];
         const emissive = this.em[idx];
         let stoneSeam = false;
-        let lit = clamp(0.24 + hemi * 0.14 + wrapM * 0.56 + fresnel * 0.28 + spec * (matType === 2 ? 0.55 : 0.24) + emissive, 0.24, 1.0);
+        let lit = clamp(0.29 + hemi * 0.14 + wrapM * 0.56 + fresnel * 0.07 + spec * (matType === 2 ? 0.24 : 0.08) + emissive, 0.27, 1.0);
         if (matType === 3) {
           const mortarZ = Math.abs((worldHitZ % 7) - 3.5) < 0.75;
           const mortarAng = Math.abs(((worldHitX + worldHitY + Math.floor(worldHitZ / 7) * 5) % 10) - 5) < 0.75;
@@ -938,24 +984,24 @@ export class Ascii3DBuffer {
 
         let ch;
         if (stoneSeam && lit < 0.75) {
-          ch = Math.abs(worldHitZ % 7) < 1.8 ? '═' : '≡';
+          ch = Math.abs(worldHitZ % 7) < 1.8 ? '═' : '─';
         } else if (isSil && !isRefl && matType !== 5 && matType !== 8 && lit > 0.28 && lit < 0.84) {
           const gx = (tR > 1e8 ? 1 : 0) - (tL > 1e8 ? 1 : 0);
           const gy = (tD > 1e8 ? 1 : 0) - (tU > 1e8 ? 1 : 0);
-          if (Math.abs(gx) > Math.abs(gy)) ch = '║';
-          else if (Math.abs(gy) > Math.abs(gx)) ch = lit > 0.58 ? '═' : '-';
+          if (Math.abs(gx) > Math.abs(gy)) ch = '│';
+          else if (Math.abs(gy) > Math.abs(gx)) ch = lit > 0.58 ? '═' : '─';
           else if (gx !== 0 && gy !== 0) ch = gx * gy > 0 ? '╱' : '╲';
-          else ch = '◈';
+          else ch = '◦';
         } else if (matType === 5) {
-          const leafRamp = '.,\';:^*+&%♣';
+          const leafRamp = '·∙\';:❧♧☘♣';
           const ci = Math.min(leafRamp.length - 1, Math.max(0, Math.floor(lit * leafRamp.length)));
           ch = leafRamp[ci];
         } else if (matType === 8) {
-          const barkRamp = '|!/:;#%▓';
+          const barkRamp = '│╵╱:∷╲▐▓';
           const ci = Math.min(barkRamp.length - 1, Math.max(0, Math.floor(lit * barkRamp.length)));
           ch = barkRamp[ci];
         } else if (matType === 3) {
-          const stoneRamp = '·,:░-≡=+▒▓#%@';
+          const stoneRamp = '·∙:∷─═+◦◇#';
           const ci = Math.min(stoneRamp.length - 1, Math.max(0, Math.floor(lit * stoneRamp.length)));
           ch = stoneRamp[ci];
         } else {
@@ -967,11 +1013,11 @@ export class Ascii3DBuffer {
         const r = this.ar[idx];
         const g = this.ag[idx];
         const b = this.ab[idx];
-        const effSpec = matType === 5 || matType === 8 ? 0 : spec;
+        const effSpec = matType === 5 || matType === 8 ? 0 : spec * 0.38;
         const shadeBoost = isRefl ? 0.58 : (matType === 5 || matType === 8) ? 0.68 + lit * 0.78 : 0.52 + lit * 0.88;
-        let baseR = r * shadeBoost + effSpec * 0.28;
-        let baseG = g * shadeBoost + effSpec * 0.3;
-        let baseB = b * (shadeBoost + (isRefl ? 0.12 : 0)) + effSpec * 0.34;
+        let baseR = r * shadeBoost + effSpec * 0.32;
+        let baseG = g * shadeBoost + effSpec * 0.29;
+        let baseB = b * (shadeBoost + (isRefl ? 0.12 : 0)) + effSpec * 0.23;
         if (emissive > 0.45) {
           baseR = Math.max(baseR, r * (0.85 + emissive * 0.45));
           baseG = Math.max(baseG, g * (0.85 + emissive * 0.45));
@@ -991,6 +1037,8 @@ export class Ascii3DBuffer {
           nx,
           ny,
           nz,
+          emissive,
+          footprint: surfaceCellFootprint(this.stepX, this.stepY, nx, ny, nz),
           ch,
           r: baseR,
           g: baseG,
@@ -1001,7 +1049,7 @@ export class Ascii3DBuffer {
         });
       }
     }
-    return { rows, isRefl, cells };
+    return { rows, isRefl, cells, stepX: this.stepX, stepY: this.stepY, maskRuns: surfaceRuns(this) };
   }
 }
 
@@ -1020,19 +1068,28 @@ export function flushBakedStaticCells(
     rimColor = null,
     lanternPos = null,
     mirrorClipCheck = null,
-    elapsed = 0
+    elapsed = 0,
+    windSway = 0,
+    fogColor = null,
+    fogAmt = 0
   }
 ) {
   const { rows, isRefl, cells } = baked;
+  const drawSurface = !isRefl && typeof renderer.drawLitGlyph === 'function'
+    ? renderer.drawLitGlyph.bind(renderer)
+    : (x,y,size,ch,r,g,b,a,additive) => renderer.drawGlyph(x,y,size,ch,r,g,b,a,additive);
   const zLiftAnchor = anchorZ * LIFT_Z;
+  if (!isRefl && baked.maskRuns) drawSurfaceMask(baked.maskRuns, renderer, toScreenX, toScreenY, anchorX, anchorY, anchorZ, worldTiltY, Math.min(1, alphaMult + .025));
 
   for (let i = 0; i < cells.length; i++) {
     const c = cells[i];
-    if (mirrorClipCheck && !mirrorClipCheck(anchorX + c.lxLocal, anchorY + c.ly)) continue;
+    if (mirrorClipCheck && !mirrorClipCheck(anchorX + c.lxLocal, anchorY + c.ly / worldTiltY)) continue;
 
+    const sway = windSway * Math.max(0, c.wz - anchorZ) / 55;
+    const worldX = c.wx + sway;
     let warmLight = 0;
     if (lanternPos) {
-      const lx = lanternPos.x - c.wx;
+      const lx = lanternPos.x - worldX;
       const lyVec = lanternPos.y - c.wy;
       const lz = (lanternPos.z || 28) - c.wz;
       const dist2 = lx * lx + lyVec * lyVec + lz * lz;
@@ -1049,23 +1106,25 @@ export function flushBakedStaticCells(
       ? Math.sin(c.py * 0.44 + elapsed * 4.4 + anchorY * 0.05) * (1.5 + (c.py / rows) * 2.0)
       : 0;
 
-    const rOut = c.r + warmLight * 0.46 + (c.isSil && rimColor && !isRefl ? rimColor[0] * 0.28 : 0);
-    const gOut = c.g + warmLight * 0.22 + (c.isSil && rimColor && !isRefl ? rimColor[1] * 0.28 : 0);
-    const bOut = c.b - warmLight * 0.08 + (c.isSil && rimColor && !isRefl ? rimColor[2] * 0.28 : 0);
+    const rOut = c.r + warmLight * 0.26 + (c.isSil && rimColor && !isRefl ? rimColor[0] * 0.13 : 0);
+    const gOut = c.g + warmLight * 0.16 + (c.isSil && rimColor && !isRefl ? rimColor[1] * 0.13 : 0);
+    const bOut = c.b - warmLight * 0.02 + (c.isSil && rimColor && !isRefl ? rimColor[2] * 0.13 : 0);
 
-    renderer.drawGlyph(
-      toScreenX(anchorX + c.lxLocal) + waveScreenX,
+    drawSurface(
+      toScreenX(anchorX + c.lxLocal + sway) + waveScreenX,
       toScreenY(
         anchorY + (c.ly - (worldTiltY === 1.0 ? zLiftAnchor : 0)) / worldTiltY,
         worldTiltY === 1.0 ? 0 : anchorZ
       ),
       cellScreenSize * (c.sMult || 1.0),
       c.ch,
-      clamp(rOut, 0, 1),
-      clamp(gOut, 0, 1),
-      clamp(bOut, 0, 1),
+      clamp(fogColor ? lerp(rOut, fogColor[0], fogAmt) : rOut, 0, 1),
+      clamp(fogColor ? lerp(gOut, fogColor[1], fogAmt) : gOut, 0, 1),
+      clamp(fogColor ? lerp(bOut, fogColor[2], fogAmt) : bOut, 0, 1),
       alphaMult * fadeRefl,
-      c.glow
+      false,
+      worldX, c.wy, c.wz, c.emissive || 0,
+      c.footprint || surfaceCellFootprint(baked.stepX || 2, baked.stepY || 2, c.nx, c.ny, c.nz)
     );
   }
 }

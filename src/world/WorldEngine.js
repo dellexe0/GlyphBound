@@ -1,3 +1,14 @@
+import { SpatialGrid } from '../engine/SpatialGrid.js';
+import { QUALITY } from '../engine/Performance.js';
+import { CREATURE_CATALOG, getEntityModelFrame, getHeroModelFrame } from '../entities/ModelCatalog.js';
+import { VisualMotion } from '../engine/VisualMotion.js';
+import { drawBossEffect } from '../entities/BossTelegraphs.js';
+import { createAdventurer, updateAdventurers, damageAdventurer, canPatrolStand } from './PatrolSystem.js';
+import { generateEncounters, canRespawnEnemy } from './EncounterDirector.js';
+import { scaleWorldEnemies, scaleEnemyToLevel } from './EnemyScaling.js';
+import { WorldRenderQueue } from '../engine/WorldRenderQueue.js';
+import { HorseNavigator, canHorseStand, canHorseTraverse, findDismountPosition } from './HorseNavigation.js';
+import { configureBoss, getBossCombatProfile, advanceBossPhase, bossSpecialCooldown, bossAttackWindup, createBossSpecialEffects, distanceToSegment } from './BossCombat.js';
 import { WORLD_SIZE, createRng } from './WorldSketchMap.js';
 import { WORLD_TILT_Y, LIFT_Z } from '../engine/Ascii3DRasterizer.js';
 import {
@@ -22,7 +33,8 @@ import {
   buildPillar3D,
   buildDestructible3D,
   buildCitadelHorizon3D,
-  buildHorizonVistaTower3D
+  buildHorizonVistaTower3D,
+  buildExpeditionCamp3D
 } from './Ascii3DScenery.js';
 
 function clamp(v, min, max) {
@@ -75,9 +87,12 @@ export class WorldEngine {
     this.dirX = 1;
     this.dirY = 0;
 
-    // Dismounted at the start near Mirror/Waterfall glade so both hero & horse are immediately obvious, [F] mounts instantly
+    // Rider and mount share one anchor until the first safe dismount.
     this.isMounted = true;
     this.callingHorse = false;
+    this.horseX = this.x;
+    this.horseY = this.y;
+    this._horseNavigator = null;
     this.inWater = false;
     this.isMoving = false;
     this.isGalloping = false;
@@ -100,6 +115,14 @@ export class WorldEngine {
     this.lastCampfire = { x: worldMap.spawnPos.x, y: worldMap.spawnPos.y };
     this.graveMarkers = [];
     this.kills = 0;
+    this.hitStop = 0;
+    this.hitSound = 0;
+    this.quality = 'high';
+    this.coopGuest = false;
+    this.coopEvents = [];
+    this.coopXp = 0;
+    this.coopGold = 0;
+    this.defeatedBosses = new Set();
     this.loreDiscovered = 0;
 
     // Skill Cooldowns & Active Combat States
@@ -179,25 +202,21 @@ export class WorldEngine {
     this._populateTreesAndRocks();
 
     this.campfires = this._buildCampfires();
+    if (!worldMap.isDungeon) for (const s of worldMap.settlements || []) if (s.id !== 'sanctuary') this.colliders.push({ x: s.x - 42, y: s.y - 60, r: 29 });
     this.chests = this._buildChests();
     this.loreTomes = this._buildLoreTomes();
     this.destructibles = this._buildDestructibles();
+    this._groundInteractables();
     this.lootDrops = [];
     this.enemies = this._buildEnemies();
     this.adventurers = this._buildMMOAdventurers();
     this.remotePlayers = [];
 
-    // Static Grass, Relief Height & Water Terrain Lookup Caches (8800x8800 vast world!)
-    this._gHalf = 880;
-    this._gDim = 1761;
-    this._grassState = new Uint8Array(this._gDim * this._gDim);
-    this._grassZ = new Float32Array(this._gDim * this._gDim);
-    this._grassSlope = new Int8Array(this._gDim * this._gDim);
-    this._wHalf = 390;
-    this._wDim = 781;
-    this._waterState = new Uint8Array(this._wDim * this._wDim);
-    this._waterFlowVx = new Float32Array(this._wDim * this._wDim);
-    this._waterFlowVy = new Float32Array(this._wDim * this._wDim);
+    this._gHalf = Math.ceil(WORLD_SIZE / 10);
+    this._gDim = this._gHalf * 2 + 1;
+    this._wHalf = Math.ceil(WORLD_SIZE / 22.6);
+    this._wDim = this._wHalf * 2 + 1;
+    this.simTime = 0;
   }
 
   _buildDestructibles() {
@@ -220,15 +239,16 @@ export class WorldEngine {
     const cx = this.worldMap.waterfallX;
     const by = this.worldMap.waterfallBaseY;
     return [
-      { x: cx - 108, y: by - 46, rx: 46, ry: 34, moss: true },
-      { x: cx - 64, y: by - 66, rx: 44, ry: 34, moss: true },
-      { x: cx - 42, y: by - 20, rx: 32, ry: 22, moss: true },
-      { x: cx + 106, y: by - 50, rx: 46, ry: 34, moss: true },
-      { x: cx + 62, y: by - 68, rx: 44, ry: 34, moss: true },
-      { x: cx + 44, y: by - 20, rx: 32, ry: 22, moss: true },
-      { x: cx, y: by - 120, rx: 64, ry: 40, moss: true },
-      { x: cx - 92, y: by - 110, rx: 52, ry: 36, moss: false },
-      { x: cx + 92, y: by - 106, rx: 52, ry: 36, moss: false }
+      { x: cx - 98, y: by - 145, rx: 54, ry: 60, moss: true },
+      { x: cx + 96, y: by - 140, rx: 57, ry: 64, moss: false },
+      { x: cx - 84, y: by - 65, rx: 48, ry: 54, moss: true },
+      { x: cx + 88, y: by - 58, rx: 52, ry: 55, moss: true },
+      { x: cx - 68, y: by + 10, rx: 33, ry: 28, moss: true },
+      { x: cx + 72, y: by + 20, rx: 37, ry: 32, moss: true },
+      { x: cx - 124, y: by + 76, rx: 37, ry: 29, moss: true },
+      { x: cx + 130, y: by + 91, rx: 29, ry: 25, moss: false },
+      { x: cx - 98, y: by + 232, rx: 34, ry: 24, moss: true },
+      { x: cx + 120, y: by + 250, rx: 42, ry: 33, moss: true }
     ];
   }
 
@@ -272,28 +292,28 @@ export class WorldEngine {
     const cx = this.worldMap.waterfallX;
     const topY = this.worldMap.waterfallTopY + 45;
     const by = this.worldMap.waterfallBaseY + 10;
-    const sprayChars = '~=*+✦.:';
+    const sprayChars = '.:.,|';
     if (p.zone === 'top') {
       p.x = cx + (this.rng() - 0.5) * 76;
       p.y = topY + (this.rng() - 0.5) * 24;
       p.vx = (this.rng() - 0.5) * 16;
       p.vy = -10 + (this.rng() - 0.5) * 14;
       p.life = 0.9 + this.rng() * 0.7;
-      p.baseSize = 7.5 + this.rng() * 5.5;
+      p.baseSize = 2 + this.rng() * 2;
     } else if (p.zone === 'stream') {
       p.x = cx + (this.rng() - 0.5) * 54;
       p.y = topY + this.rng() * (by - topY);
       p.vx = (this.rng() - 0.5) * 8;
       p.vy = 115 + this.rng() * 65;
       p.life = 0.55 + this.rng() * 0.55;
-      p.baseSize = 7.0 + this.rng() * 5.0;
+      p.baseSize = 2 + this.rng() * 2;
     } else {
       p.x = cx + (this.rng() - 0.5) * 82;
       p.y = by + (this.rng() - 0.5) * 14;
       p.vx = (p.x - cx) * (0.35 + this.rng() * 0.45) + (this.rng() - 0.5) * 22;
       p.vy = -20 - this.rng() * 24;
       p.life = 1.0 + this.rng() * 0.8;
-      p.baseSize = 8.5 + this.rng() * 6.5;
+      p.baseSize = 2 + this.rng() * 2;
     }
     p.ch = sprayChars[Math.floor(this.rng() * sprayChars.length)];
     p.age = randomAge ? this.rng() * p.life : 0;
@@ -307,10 +327,10 @@ export class WorldEngine {
       arr.push({
         x: cx + (this.rng() - 0.5) * 220,
         y: by - 170 + this.rng() * 210,
-        size: 11 + this.rng() * 15,
+        size: 2 + this.rng() * 3,
         phase: this.rng() * Math.PI * 2,
         speed: 1.8 + this.rng() * 2.8,
-        ch: this.rng() > 0.45 ? '+' : this.rng() > 0.4 ? '*' : '✦'
+        ch: this.rng() > 0.45 ? '.' : ':'
       });
     }
     return arr;
@@ -343,6 +363,7 @@ export class WorldEngine {
     const sx = this.worldMap.spawnPos.x;
     const sy = this.worldMap.spawnPos.y;
     const isClearOfPoi = (x, y) => {
+      if ((this.worldMap.landmarks || []).some(p => Math.hypot(x - p.x, y - p.y) < (p.kind === 'camp' ? 200 : 100))) return false;
       if (Math.hypot(x - sx, y - sy) < 115) return false;
       if (Math.hypot(x - this.worldMap.bridgePos.x, y - this.worldMap.bridgePos.y) < 120) return false;
       if (this.worldMap.bridgeNorthPos && Math.hypot(x - this.worldMap.bridgeNorthPos.x, y - this.worldMap.bridgeNorthPos.y) < 120) return false;
@@ -363,8 +384,8 @@ export class WorldEngine {
     const starterCandidates = [
       { x: sx - 175, y: sy - 10, kind: 'willow', scale: 1.15 },
       { x: sx + 170, y: sy + 18, kind: 'clearing_oak', scale: 1.1 },
-      { x: sx - 135, y: sy - 135, kind: 'pine', scale: 1.08 },
-      { x: sx + 140, y: sy - 125, kind: 'pine', scale: 1.05 }
+      { x: sx - 135, y: sy - 135, kind: 'clearing_oak', scale: 1.3 },
+      { x: sx + 140, y: sy - 125, kind: 'willow', scale: 1.4 }
     ];
     for (const st of starterCandidates) {
       if (!this.worldMap.isWater(st.x, st.y) && this.worldMap.getRoadFactor(st.x, st.y) < 0.35) {
@@ -374,9 +395,9 @@ export class WorldEngine {
     }
 
     // Archipelago Forest Groves with wide 115u spacing across vast 8800x8800 world
-    for (let i = 0; i < 8200 && this.trees.length < 340; i++) {
-      const x = (this.rng() - 0.5) * 7800;
-      const y = (this.rng() - 0.5) * 7800;
+    for (let i = 0; i < 18000 && this.trees.length < 760; i++) {
+      const x = (this.rng() - 0.5) * WORLD_SIZE * .92;
+      const y = (this.rng() - 0.5) * WORLD_SIZE * .92;
       const elev = this.worldMap.getElevation(x, y);
       if (elev < 0.08 || elev > 0.45) continue;
       if (this.worldMap.getRoadFactor(x, y) > 0.25) continue;
@@ -398,17 +419,18 @@ export class WorldEngine {
                   ? 'pine'
                   : 'clearing_oak';
       this.trees.push({ x, y, kind, scale: 1.02 + this.rng() * 0.45 });
-      if (kind !== 'dead') this.colliders.push({ x, y, r: 15 });
+      this.colliders.push({ x, y, r: kind === 'dead' ? 8 : 15 });
     }
 
     // Scattered Prominent Shoreline & Field Boulders across vast 8800x8800 world
-    for (let i = 0; i < 2400 && this.boulders.length < 105; i++) {
-      const x = (this.rng() - 0.5) * 7600;
-      const y = (this.rng() - 0.5) * 7600;
+    for (let i = 0; i < 6400 && this.boulders.length < 230; i++) {
+      const x = (this.rng() - 0.5) * WORLD_SIZE * .92;
+      const y = (this.rng() - 0.5) * WORLD_SIZE * .92;
       const elev = this.worldMap.getElevation(x, y);
       if (elev < 0.06 || elev > 0.42) continue;
       if (this.worldMap.getRoadFactor(x, y) > 0.32) continue;
       if (this.worldMap.isOnBridge(x, y)) continue;
+      if (!isClearOfPoi(x, y)) continue;
       if (Math.hypot(x - sx, y - sy) < 110) continue;
       if (Math.hypot(x - this.worldMap.bridgePos.x, y - this.worldMap.bridgePos.y) < 95) continue;
       if (Math.hypot(x - this.worldMap.mirrorLakeX, y - this.worldMap.mirrorLakeY) < 190) continue;
@@ -425,7 +447,7 @@ export class WorldEngine {
 
   _buildCampfires() {
     return [
-      { x: this.worldMap.spawnPos.x - 54, y: this.worldMap.spawnPos.y + 42 },
+      { x: this.worldMap.waterfallX + 205, y: this.worldMap.plungePoolY + 100 },
       { x: this.worldMap.bridgePos.x - 62, y: this.worldMap.bridgePos.y - 26 },
       { x: this.worldMap.darkwoodPos.x + 40, y: this.worldMap.darkwoodPos.y + 40 },
       { x: this.worldMap.mirrorLakeX - 185, y: this.worldMap.mirrorLakeY - 120 },
@@ -435,7 +457,27 @@ export class WorldEngine {
       { x: this.worldMap.harborPos.x + 80, y: this.worldMap.harborPos.y - 55 },
       { x: this.worldMap.obeliskPos.x - 140, y: this.worldMap.obeliskPos.y + 45 },
       { x: this.worldMap.citadelPos.x + 75, y: this.worldMap.citadelPos.y + 135 }
-    ];
+    ].concat(this.worldMap.isDungeon ? [] : (this.worldMap.settlements || []).filter(s => s.id !== 'sanctuary').map(s => ({ x: s.x, y: s.y, id: s.id })));
+  }
+
+  _groundInteractables() {
+    if (this.worldMap.isDungeon) return;
+    for (const list of [this.campfires, this.chests, this.loreTomes]) for (const p of list) {
+      const isFire = list === this.campfires;
+      const valid = (x, y) => canPatrolStand(this, x, y, 8) && (!isFire || !this.worldMap.isOnBridge(x, y));
+      if (valid(p.x, p.y)) continue;
+      let found = null;
+      for (let r = 12; r <= 336 && !found; r += 12) {
+        let score = -Infinity;
+        for (let i = 0; i < 24; i++) {
+          const a = i / 24 * Math.PI * 2, x = p.x + Math.cos(a) * r, y = p.y + Math.sin(a) * r;
+          if (!valid(x, y)) continue;
+          const road = this.worldMap.getRoadFactor(x, y);
+          if (road > score) { found = { x, y }; score = road; }
+        }
+      }
+      Object.assign(p, found || this.worldMap.spawnPos);
+    }
   }
 
   _buildChests() {
@@ -446,7 +488,10 @@ export class WorldEngine {
       { id: 'c4', x: this.worldMap.bastionPos.x + 95, y: this.worldMap.bastionPos.y - 80, opened: false, gold: 160, xp: 130, rarity: 'relic' },
       { id: 'c5', x: this.worldMap.cryptPos.x + 120, y: this.worldMap.cryptPos.y - 72, opened: false, gold: 185, xp: 150, rarity: 'relic' },
       { id: 'c6', x: this.worldMap.highGroundPos.x - 120, y: this.worldMap.highGroundPos.y + 68, opened: false, gold: 210, xp: 175, rarity: 'relic' }
-    ];
+    ].concat(this.worldMap.isDungeon ? [] : (this.worldMap.frontierRegions || []).map((r, i) => ({
+      id: `frontier_c${i}`, x: r.x + 62, y: r.y + 70, opened: false,
+      gold: 100 + r.level * 12, xp: 75 + r.level * 10, rarity: r.level > 15 ? 'relic' : 'runic'
+    })));
   }
 
   /**
@@ -540,8 +585,10 @@ export class WorldEngine {
       hp: maxHp,
       maxHp,
       dmg,
+      baseDmg: dmg,
       armor,
       speed,
+      baseSpeed: speed,
       xpReward,
       isBoss,
       isElite,
@@ -557,7 +604,7 @@ export class WorldEngine {
       windup: 0,
       windupMax: isBoss ? 0.85 : isElite ? 0.72 : 0.6,
       aggroRange: isBoss ? 220 : isElite ? 195 : 175,
-      atkRange: kind === 'dragon' || kind === 'hydra_boss' ? 84 : kind === 'behemoth_boss' ? 78 : kind === 'golem_boss' ? 74 : kind === 'lich_boss' || kind === 'reaper_boss' ? 136 : kind === 'warden_boss' ? 58 : kind === 'skeleton_archer' ? 145 : 44,
+      atkRange: kind === 'dragon' || kind === 'hydra_boss' ? 84 : kind === 'behemoth_boss' ? 78 : kind === 'golem_boss' ? 74 : kind === 'lich_boss' || kind === 'reaper_boss' ? 136 : kind === 'warden_boss' ? 58 : CREATURE_CATALOG[kind]?.role === 'ranged' ? 150 : CREATURE_CATALOG[kind]?.role === 'bruiser' ? 52 : 44,
       dirX: 1,
       dirY: 0,
       moving: false,
@@ -571,123 +618,27 @@ export class WorldEngine {
       specialCooldown: isBoss ? 3.4 + this.rng() * 1.2 : 99
     });
 
-    // Landmark Guard Patrols around Procedural Spawn & Key Ruins
-    const dw = this.worldMap.darkwoodPos;
-    const ml = { x: this.worldMap.mirrorLakeX, y: this.worldMap.mirrorLakeY };
-    const bs = this.worldMap.bastionPos;
-    const cr = this.worldMap.cryptPos;
-    const hgPt = this.worldMap.highGroundPos;
-    const hbPt = this.worldMap.harborPos;
-    const wp = this.worldMap.wyrmPeakPos;
-    const obPt = this.worldMap.obeliskPos;
-    const ctPt = this.worldMap.citadelPos;
-
-    const biomePools = {
-      waterfall_glade: [
-        ['skeleton', 'Hollow Skeleton'],
-        ['wolf', 'Silvermane Timberwolf'],
-        ['skeleton_archer', 'Glade Bone-Bow'],
-        ['briar_fiend', 'Thornwood Sapling']
-      ],
-      darkwood: [
-        ['skeleton', 'Darkwood Revenant'],
-        ['wolf', 'Nightfang Direwolf'],
-        ['briar_fiend', 'Ancient Briar Fiend'],
-        ['skeleton_archer', 'Risen Bowbone']
-      ],
-      spider_hollow: [
-        ['wolf', 'Brood-Hound Stalker'],
-        ['briar_fiend', 'Webbound Treant'],
-        ['skeleton_archer', 'Venomwood Archer'],
-        ['bog_stalker', 'Hollow Mire Hulk']
-      ],
-      sunken_bastion: [
-        ['iron_sentinel', 'Bastion Iron Sentinel'],
-        ['skeleton', 'Bastion Knight'],
-        ['skeleton_archer', 'Rampart Marksman']
-      ],
-      sunken_crypt: [
-        ['ash_wraith', 'Cinderbone Wraith'],
-        ['skeleton', 'Crypt Swordsman'],
-        ['skeleton_archer', 'Ossuary Deadeye'],
-        ['crimson_gargoyle', 'Crypt Gargoyle']
-      ],
-      crimson_crag: [
-        ['crimson_gargoyle', 'Crag Gargoyle'],
-        ['wolf', 'Crimson Crag Stalker'],
-        ['skeleton', 'Autumn Bone-Knight']
-      ],
-      high_ground: [
-        ['bog_stalker', 'Cragstone Hulk'],
-        ['iron_sentinel', 'Highland Golem-Guard'],
-        ['crimson_gargoyle', 'Abyssal Gargoyle']
-      ],
-      mire_harbor: [
-        ['bog_stalker', 'Abyssal Bog Hulk'],
-        ['ash_wraith', 'Fjord Phantom'],
-        ['wolf', 'Mire-Fang Hound']
-      ],
-      ashen_peak: [
-        ['crimson_gargoyle', 'Wyrmfire Gargoyle'],
-        ['ash_wraith', 'Ashen Choir Wraith'],
-        ['iron_sentinel', 'Obsidian Sentinel'],
-        ['skeleton', 'Wyrm Cult Boneguard']
-      ],
-      obelisk_sanctum: [
-        ['crimson_gargoyle', 'Solar Obelisk Fiend'],
-        ['ash_wraith', 'Cinder Seraph-Shade'],
-        ['iron_sentinel', 'Sunguard Automaton']
-      ],
-      pale_citadel: [
-        ['iron_sentinel', 'Pale Citadel Sentinel'],
-        ['ash_wraith', 'Astral Wraith'],
-        ['crimson_gargoyle', 'Moonstone Gargoyle']
-      ],
-      elderwood_ridge: [
-        ['briar_fiend', 'Elderwood Colossus'],
-        ['wolf', 'Moon-Spire Direwolf'],
-        ['bog_stalker', 'Elder Mire Brute']
-      ]
-    };
-
-    // Procedural Biome Monster Population (65+ diverse mobs + Elite Champions across the entire map!)
-    const sx = this.worldMap.spawnPos.x;
-    const sy = this.worldMap.spawnPos.y;
-    const anchors = [
-      [dw.x, dw.y], [dw.x - 120, dw.y + 90], [ml.x + 210, ml.y - 60], [ml.x - 230, ml.y + 70],
-      [bs.x - 140, bs.y + 90], [cr.x + 110, cr.y - 90], [hgPt.x + 120, hgPt.y + 80],
-      [hbPt.x + 140, hbPt.y - 110], [wp.x - 130, wp.y + 180], [wp.x + 160, wp.y + 160],
-      [obPt.x - 160, obPt.y - 90], [ctPt.x - 150, ctPt.y + 180], [ctPt.x + 160, ctPt.y + 170]
-    ];
-
-    const pushMobAt = (mx, my, forceElite = false) => {
-      if (this.worldMap.isWater(mx, my) || this.worldMap.isCliffBlocked(mx, my)) return false;
-      if (Math.hypot(mx - sx, my - sy) < 115) return false;
-      if (list.some((m) => Math.hypot(m.x - mx, m.y - my) < 62)) return false;
-      const biome = this.worldMap.getBiomeId(mx, my);
-      const pool = biomePools[biome] || biomePools.waterfall_glade;
-      const pick = pool[Math.floor(this.rng() * pool.length)];
-      const kind = pick[0];
-      const name = pick[1];
-      const lv = Math.max(1, Math.round(Math.hypot(mx, my) / 230) + 1);
-      const isElite = forceElite || (lv >= 3 && this.rng() < 0.22);
-      const baseHp = kind === 'bog_stalker' || kind === 'iron_sentinel' || kind === 'briar_fiend' ? 128 : kind === 'wolf' ? 76 : 94;
-      const hp = Math.round((baseHp + lv * 28) * (isElite ? 1.65 : 1.0));
-      const dmg = Math.round(((kind === 'bog_stalker' || kind === 'crimson_gargoyle' ? 16 : 13) + lv * 3.2) * (isElite ? 1.32 : 1.0));
-      const spd = kind === 'wolf' ? 88 : kind === 'ash_wraith' || kind === 'crimson_gargoyle' ? 76 : kind === 'bog_stalker' ? 54 : 62;
-      const xp = Math.round((38 + lv * 16) * (isElite ? 1.85 : 1.0));
-      list.push(makeEnemy(kind, name, mx, my, lv, hp, dmg, lv * 6 + (isElite ? 14 : 0), spd, xp, false, null, isElite));
-      return true;
-    };
-
-    for (let i = 0; i < anchors.length; i++) {
-      pushMobAt(anchors[i][0], anchors[i][1], i % 3 === 0);
+    const encounters = generateEncounters(this.worldMap, CREATURE_CATALOG, {
+      colliders: this.colliders, campfires: this.campfires, maxMobs: 260
+    });
+    this.encounterCount = new Set(encounters.map(e => e.encounterId)).size;
+    for (const [i, record] of encounters.entries()) {
+      const species = CREATURE_CATALOG[record.kind], lv = record.level;
+      const baseHp = species.hp || (species.role === 'bruiser' ? 128 : record.kind === 'wolf' ? 76 : 94);
+      const hp = Math.round((baseHp + lv * 24) * (record.isElite ? 1.55 : 1));
+      const dmg = Math.round(((species.damage || 13) + lv * 2.8) * (record.isElite ? 1.25 : 1));
+      const speed = species.speed || (species.role === 'pursuer' ? 86 : species.role === 'bruiser' ? 53 : 62);
+      const e = makeEnemy(record.kind, record.name, record.x, record.y, lv, hp, dmg,
+        lv * 5 + (record.isElite ? 12 : 0), speed, Math.round((38 + lv * 16) * (record.isElite ? 1.75 : 1)), false, null, record.isElite);
+      e.id = 'enc_' + i;
+      Object.assign(e, { encounterId: record.encounterId, zoneId: record.zoneId,
+        homeRadius: record.homeRadius, respawnDelay: record.respawnDelay });
+      if (species.role === 'bruiser') e.windupMax = .9;
+      if (species.role === 'pursuer') e.aggroRange = 215;
+      list.push(e);
     }
-    for (let attempts = 0; attempts < 2200 && list.length < 140; attempts++) {
-      const mx = (this.rng() - 0.5) * 7500;
-      const my = (this.rng() - 0.5) * 7500;
-      pushMobAt(mx, my, false);
-    }
+    // Boss IDs remain compatible with existing 3.0/3.1 saves.
+    eid = 141;
 
     // Boss 1: High Warden Malakor at Sunken Stone Bastion (Talkable + Tactical Duel!)
     list.push(
@@ -890,6 +841,7 @@ export class WorldEngine {
     sovereign.windupMax = 0.9;
     sovereign.aggroRange = 260;
     list.push(sovereign);
+    for (const enemy of list) if (enemy.isBoss) configureBoss(enemy);
 
     return list;
   }
@@ -907,16 +859,12 @@ export class WorldEngine {
       { name: 'Astrid', lv: 6, x: bs.x - 140, y: bs.y + 40, mounted: true, swordFx: 'frost', styleIdx: 4 },
       { name: 'Lyra', lv: 4, x: sp.x + 110, y: sp.y - 60, mounted: false, swordFx: 'steel', styleIdx: 1 }
     ];
-    return names.map((a, idx) => ({
-      ...a,
-      homeX: a.x,
-      homeY: a.y,
-      dirX: 1,
-      dirY: 0,
-      moving: false,
-      slashTimer: 0,
-      phase: idx * 1.7
-    }));
+    if (!this.worldMap.isDungeon) for (const [i, s] of (this.worldMap.settlements || []).entries()) {
+      if (s.id === 'sanctuary') continue;
+      names.push({ name: ['Rowan', 'Eira', 'Bram', 'Soren'][i % 4], lv: s.level || 10 + i * 3,
+        x: s.x + 90, y: s.y + 25, mounted: i % 2 === 0, swordFx: i % 2 ? 'frost' : 'steel', styleIdx: i % 5, patrolRadius: s.patrolRadius });
+    }
+    return names.map((a, idx) => createAdventurer(this, a, idx));
   }
 
   getLanternPos() {
@@ -979,28 +927,45 @@ export class WorldEngine {
   }
 
   toggleMount() {
+    const navigation = this._horseNavigator ||= new HorseNavigator(this);
     if (this.isMounted) {
-      this.isMounted = false;
-      this.horseX = this.x - this.dirX * 26;
-      this.horseY = this.y + 6;
+      const landing = findDismountPosition(this);
+      if (!landing) return 'Здесь тесно или небезопасно спешиваться. Найди сухую свободную площадку.';
+      this.horseX = this.x;
+      this.horseY = this.y;
+      this.horseYaw = this.yaw;
       this.horseFacing = this.facing;
-      return 'Dismounted White Warhorse (left behind as [H]).';
+      this.isMounted = false;
+      this.x = landing.x;
+      this.y = landing.y;
+      this.z = this.worldMap.getWalkZ(this.x,this.y);
+      this.vx = this.vy = this.currentSpeed = this.dashTimer = 0;
+      return navigation.setState('idle','Ты спешился. F — сесть в седло, G — позвать жеребца.');
     }
-    if (Math.hypot(this.x - this.horseX, this.y - this.horseY) < 95) {
+    const horse = { x:this.horseX,y:this.horseY };
+    if (Math.hypot(this.x-this.horseX,this.y-this.horseY) <= 64
+      && canHorseStand(this,horse.x,horse.y) && canHorseTraverse(this,this,horse,7)) {
       this.isMounted = true;
-      this.callingHorse = false;
       this.x = this.horseX;
       this.y = this.horseY;
-      return 'Mounted White Warhorse!';
+      this.z = this.worldMap.getWalkZ(this.x,this.y);
+      this.yaw = this.horseYaw;
+      this.dirX = Math.cos(this.yaw); this.dirY = Math.sin(this.yaw);
+      this.facing = this.horseFacing;
+      this.vx = this.vy = this.currentSpeed = this.dashTimer = 0;
+      return navigation.setState('mounted','Ты в седле.');
     }
-    this.callingHorse = true;
-    return 'Too far — whistling your Warhorse to your side!';
+    return navigation.request();
   }
 
   callHorse() {
-    if (this.isMounted) return 'Already mounted.';
-    this.callingHorse = true;
-    return 'Whistled for your Warhorse!';
+    const navigation = this._horseNavigator ||= new HorseNavigator(this);
+    return this.callingHorse || navigation.state === 'planning' ? navigation.cancel() : navigation.request();
+  }
+
+  getHorseStatus() {
+    const navigation = this._horseNavigator ||= new HorseNavigator(this);
+    return navigation.status();
   }
 
   triggerDash() {
@@ -1054,8 +1019,14 @@ export class WorldEngine {
     }
   }
 
-  _applyHeroHit(target, baseMult, bonusCrit = 0, stunDur = 0, applyBleed = false) {
-    const c = this.build.computed;
+  _applyHeroHit(target, baseMult, bonusCrit = 0, stunDur = 0, applyBleed = false, attacker = null) {
+    if (!target?.alive || (target.isBoss && target.returningHome)) return { killed: false, xp: 0, gold: 0, msg: null };
+    if (this.coopGuest) {
+      this.coopEvents.push({ kind: 'hit', target: target.id, mult: baseMult, crit: bonusCrit, stun: stunDur, bleed: applyBleed });
+      return { killed: false, xp: 0, gold: 0, msg: null };
+    }
+    const c = attacker?.computed || this.build.computed;
+    target.playerTagged = true;
     this.combatTimer = 6.5;
     let rollBase = lerp(c.minDmg, c.maxDmg, this.rng()) * baseMult;
     const lowHpBonus = this.hp / c.maxHp < 0.3 ? 12 : 0; // Desperation Last Stand!
@@ -1071,9 +1042,15 @@ export class WorldEngine {
     const finalDmg = Math.max(2, Math.round(dmg * armorFactor));
     target.hp = Math.max(0, target.hp - finalDmg);
     target.hitFlash = 0.14;
-    if (stunDur > 0) {
-      target.stunTimer = Math.max(target.stunTimer, stunDur + (c.stunBonus || 0));
+    if (stunDur > 0 && (!target.isBoss || !(target.stunImmuneTimer > 0))) {
+      const duration = stunDur + (c.stunBonus || 0);
+      target.stunTimer = Math.max(target.stunTimer, target.isBoss ? Math.min(.4, duration * .3) : duration);
       target.windup = 0;
+      if (target.isBoss) {
+        target.stunImmuneTimer = 4.5;
+        target.specialWindup = false;
+        target.comboRemaining = 0;
+      }
     }
 
     if (applyBleed || (isCrit && c.bleedChance > 0 && this.rng() * 100 < c.bleedChance)) {
@@ -1082,10 +1059,12 @@ export class WorldEngine {
     }
 
     // Leech / Life on Hit (Meaningful in-combat sustain!)
-    if (c.lifeOnHit > 0) {
+    if (!attacker && c.lifeOnHit > 0) {
       this.hp = Math.min(c.maxHp, this.hp + c.lifeOnHit);
     }
 
+    this.hitStop = Math.max(this.hitStop, isCrit ? 0.055 : 0.028);
+    this.hitSound = isCrit ? 1 : 0.65;
     const fxCols = this._getSwordFxRgb();
     if (isCrit) this.shakeIntensity = Math.max(this.shakeIntensity, 2.8);
     this._spawnParticles(target.x, target.y - 12, isCrit ? 12 : 6, isCrit ? '✦' : '*', isCrit ? 14 : 11, fxCols[0], fxCols[1], fxCols[2], 115);
@@ -1102,24 +1081,36 @@ export class WorldEngine {
 
     this.targetEnemyId = target.id;
 
-    // Boss Phase II Enrage (< 50% HP!)
-    if (target.isBoss && target.hp > 0 && target.hp <= target.maxHp * 0.5 && !target.enraged) {
-      target.enraged = true;
-      target.speed = Math.round(target.speed * 1.24);
-      target.dmg = Math.round(target.dmg * 1.25);
-      target.specialCooldown = Math.min(target.specialCooldown, 0.8);
-      this.shakeIntensity = Math.max(this.shakeIntensity, 6.0);
-      this._spawnFloatingText(target.x, target.y - 54, 'PHASE II: ENRAGED!', 1.0, 0.28, 0.16, 13);
-      this._emitGrassImpulse(target.x, target.y, 0, 0, 95, 20, 1.1, true);
-    }
+    if (target.isBoss) this._updateBossPhase(target);
 
+    return this._defeatEnemy(target, attacker);
+  }
+
+  // All damage sources share one reward path, including damage over time.
+  _defeatEnemy(target, attacker = null) {
     const outcome = { killed: false, lootDropped: null, xp: 0, gold: 0, msg: null };
-    if (target.hp <= 0) {
+    const c = attacker?.computed || this.build.computed;
+    if (target.alive && target.hp <= 0) {
+      target.hp = 0;
       target.alive = false;
       target.enraged = false;
+      target.bossPhase = 1;
+      target.engaged = false;
+      target.comboRemaining = 0;
+      target.specialWindup = target.specialActive = false;
+      target.speed = target.baseSpeed ?? target.speed;
+      target.dmg = target.baseDmg ?? target.dmg;
+      target.windup = target.bleedTimer = target.stunTimer = 0;
       target.respawnTimer = target.isBoss ? 55 : 22;
+      if (target.respawnDelay) target.respawnTimer = target.respawnDelay;
+      outcome.killed = true;
+      const playerNearby = Math.hypot(this.x - target.x, this.y - target.y) < 650
+        || this.remotePlayers.some(p => p.scene === (this.sceneId || 'surface') && Math.hypot(p.x - target.x, p.y - target.y) < 650);
+      if (attacker?.npc && !(target.playerTagged && playerNearby)) return outcome;
       this.kills++;
-      if (c.lifeOnKill > 0) this.hp = Math.min(c.maxHp, this.hp + c.lifeOnKill);
+      this.coopXp += target.xpReward;
+      if (target.isBoss) this.defeatedBosses.add(target.id);
+      if (!attacker && c.lifeOnKill > 0) this.hp = Math.min(c.maxHp, this.hp + c.lifeOnKill);
       const maxFl = c.maxFlasks || 3;
       if (this.flasks < maxFl && (target.isBoss || this.rng() < 0.3)) {
         this.flasks++;
@@ -1129,6 +1120,7 @@ export class WorldEngine {
       outcome.xp = target.xpReward;
       outcome.gold = 12 + target.lv * 8 + (target.isBoss ? 120 : 0);
       this.build.gold += outcome.gold;
+      this.coopGold += outcome.gold;
       if (target.isBoss || this.rng() < 0.55) {
         const drop = rollLootDrop(this.rng, target.lv, target.isBoss ? 'relic' : null);
         this.lootDrops.push({ x: target.x, y: target.y, item: drop, age: 0 });
@@ -1137,6 +1129,114 @@ export class WorldEngine {
       outcome.msg = `Slain ${target.name}! +${outcome.xp} XP, +${outcome.gold}g`;
     }
     return outcome;
+  }
+
+  _updateBossPhase(e) {
+    if (!advanceBossPhase(e)) return;
+    this.shakeIntensity = Math.max(this.shakeIntensity, e.bossPhase === 3 ? 8 : 6);
+    this._spawnFloatingText(e.x, e.y - 58, e.bossPhase === 3 ? 'PHASE III: LAST WRATH!' : 'PHASE II: ENRAGED!', 1, .3, .16, 13);
+    this._emitGrassImpulse(e.x, e.y, 0, 0, 100, 20, 1.1, true);
+  }
+
+  _startBossAttack(e, special, victim, combo = false) {
+    const target = victim || this;
+    e.attackAimX = target.x;
+    e.attackAimY = target.y;
+    const d = Math.hypot(target.x - e.x, target.y - e.y) || 1;
+    e.dirX = (target.x - e.x) / d;
+    e.dirY = (target.y - e.y) / d;
+    e.specialWindup = special;
+    e.windupMax = bossAttackWindup(e, special, combo);
+    e.windup = e.windupMax;
+    e.moving = false;
+    if (special) {
+      e.attackPattern = (e.bossCastCount || 0) % 2;
+      const label = getBossCombatProfile(e).label;
+      this._spawnFloatingText(e.x, e.y - 48, label + (e.attackPattern ? ' II' : ''), 1, .62, .25, 11);
+    } else if (!combo) {
+      e.comboRemaining = getBossCombatProfile(e).combo ? Math.max(0, (e.bossPhase || 1) - 1) : 0;
+    }
+  }
+
+  _stepBoss(e, dx, dy, returning = false) {
+    // Try small steering changes around pillars/rocks instead of walking into
+    // the same obstacle forever. Every candidate still uses real terrain.
+    for (const angle of [0, .55, -.55, 1.05, -1.05]) {
+      const c = Math.cos(angle), s = Math.sin(angle);
+      if (this._moveEnemy(e, dx * c - dy * s, dx * s + dy * c, returning)) return true;
+    }
+    return false;
+  }
+
+  _patrolBossArena(e, dt) {
+    const heavy = e.kind === 'golem_boss' || e.kind === 'behemoth_boss';
+    const radius = heavy ? 38 : e.kind === 'dragon' ? 65 : 52;
+    const angle = (e.phase || 0) + (e.animTimer || 0) * (heavy ? .075 : .115);
+    const tx = e.homeX + Math.cos(angle) * radius;
+    const ty = e.homeY + Math.sin(angle) * radius * .75;
+    const d = Math.hypot(tx - e.x, ty - e.y);
+    if (d < 4) { e.moving = false; return; }
+    e.dirX = (tx - e.x) / d; e.dirY = (ty - e.y) / d;
+    const step = Math.min(d, e.speed * (heavy ? .2 : .3) * dt);
+    e.moving = this._stepBoss(e, e.dirX * step, e.dirY * step);
+  }
+
+  _repositionBoss(e, dt, dx, dy, distance) {
+    const heavy = e.kind === 'golem_boss' || e.kind === 'behemoth_boss';
+    const caster = e.kind === 'lich_boss' || e.kind === 'reaper_boss';
+    const d = Math.max(1, distance), ux = dx / d, uy = dy / d;
+    const side = Math.sin((e.phase || 0) + (e.bossCastCount || 0) * .9) < 0 ? -1 : 1;
+    const preferred = caster ? 155 : e.kind === 'dragon' ? 125 : e.atkRange * .85;
+    const radial = clamp((distance - preferred) / 85, -.65, .6);
+    let mx = -uy * side * .8 + ux * radial;
+    let my = ux * side * .8 + uy * radial;
+    const homeD = Math.hypot(e.x - e.homeX, e.y - e.homeY);
+    if (homeD > getBossCombatProfile(e).leash * .65) {
+      mx += (e.homeX - e.x) / homeD;
+      my += (e.homeY - e.y) / homeD;
+    }
+    const step = e.speed * (heavy ? .22 : caster ? .42 : .34) * dt;
+    const length = Math.hypot(mx, my) || 1;
+    e.moving = this._stepBoss(e, mx / length * step, my / length * step);
+  }
+
+  _returnBossToArena(e) {
+    const x = e.x, y = e.y;
+    this._resetEnemy(e);
+    // Reset combat immediately, but physically walk back rather than teleport.
+    e.x = x; e.y = y;
+    e.returningHome = true;
+  }
+
+  _resetEnemy(e) {
+    e.hp = e.maxHp;
+    e.enraged = false;
+    e.speed = e.baseSpeed ?? e.speed;
+    e.dmg = e.baseDmg ?? e.dmg;
+    e.windup = e.strikeTimer = e.bleedTimer = e.stunTimer = e.atkCooldown = 0;
+    e.specialWindup = e.specialActive = e.moving = false;
+    e.specialCooldown = e.isBoss ? 2.6 : 99;
+    if (e.isBoss) {
+      e.bossPhase = 1;
+      e.attackPattern = e.bossCastCount = e.comboRemaining = 0;
+      e.disengageTimer = e.stunImmuneTimer = 0;
+      e.engaged = false;
+      e.returningHome = false;
+      e.attackAimX = e.attackAimY = null;
+      e.windupMax = getBossCombatProfile(e).windup;
+      e.webCooldown = 2;
+      if (e.baseArmor !== undefined) e.armor = e.baseArmor;
+      // Pending ground strikes and projectiles must not survive a reset.
+      for (const fx of this.bossEffects) if (fx.owner === e) fx.life = 0;
+    }
+    e.playerTagged = false;
+    e.aggroPatrolId = null;
+    e.animState = 'idle';
+    e.x = e.homeX;
+    e.y = e.homeY;
+    if (!this.coopGuest) scaleEnemyToLevel(e, Math.max(this.build.level, e.pendingScaleLevel || 1), {
+      anchorLevel: this.sceneId === 'archive' ? e.scalingAnchorLevel || this.build.level : 1
+    });
   }
 
   _getSwordFxRgb() {
@@ -1423,6 +1523,7 @@ export class WorldEngine {
       this.playerBleedTimer = 0;
       leveled = true;
     }
+    if (leveled) scaleWorldEnemies(this);
     return leveled;
   }
 
@@ -1434,6 +1535,11 @@ export class WorldEngine {
     }
     this.x = this.lastCampfire.x;
     this.y = this.lastCampfire.y;
+    this.z = this.worldMap.getWalkZ(this.x, this.y);
+    this.vx = this.vy = this.currentSpeed = 0;
+    this.dashTimer = this.moveWakeGrace = 0;
+    this.stamina = this.build.computed.maxStamina;
+    this.evadeIframeTimer = 1.2;
     if (this.isMounted) {
       this.horseX = this.x;
       this.horseY = this.y;
@@ -1446,13 +1552,8 @@ export class WorldEngine {
     this.bossEffects.length = 0;
     // Wounded bosses recover upon player wipe so boss encounters demand tactical survival!
     for (const e of this.enemies) {
-      if (e.alive && e.isBoss && e.hp < e.maxHp) {
-        e.hp = e.maxHp;
-        e.enraged = false;
-        e.windup = 0;
-        e.specialWindup = false;
-        e.x = e.homeX;
-        e.y = e.homeY;
+      if (e.alive && e.isBoss && (e.hp < e.maxHp || e.engaged)) {
+        this._resetEnemy(e);
       }
     }
     return lostGold;
@@ -1502,8 +1603,11 @@ export class WorldEngine {
   }
 
   update(dt, elapsed, input) {
+    scaleWorldEnemies(this);
     const out = { damageToPlayer: 0, xpGained: 0, messages: [] };
+    this.simTime += dt;
 
+    if (this.hitStop > 0) { this.hitStop = Math.max(0, this.hitStop - dt); dt *= 0.18; }
     // Cooldowns & Buff Timers
     if (this.slashTimer > 0) this.slashTimer = Math.max(0, this.slashTimer - dt);
     if (this.slashCooldown > 0) this.slashCooldown = Math.max(0, this.slashCooldown - dt);
@@ -1604,20 +1708,11 @@ export class WorldEngine {
       this.horseY = this.y;
       this.horseYaw = rotateTowardAngle(this.horseYaw, this.yaw, 9.5 * dt);
       this.horseFacing = this.facing;
-    } else if (this.callingHorse) {
-      const hdx = this.x - this.horseX;
-      const hdy = this.y - this.horseY;
-      const d = Math.hypot(hdx, hdy);
-      if (d < 42) {
-        this.callingHorse = false;
-        this.isMounted = true;
-      } else {
-        const targetHYaw = Math.atan2(hdy, hdx);
-        this.horseYaw = rotateTowardAngle(this.horseYaw, targetHYaw, 8.5 * dt);
-        this.horseX += Math.cos(this.horseYaw) * 210 * dt;
-        this.horseY += Math.sin(this.horseYaw) * 210 * dt;
-        this.horseFacing = Math.abs(hdx) > Math.abs(hdy) ? (hdx > 0 ? 'right' : 'left') : hdy > 0 ? 'down' : 'up';
-      }
+    } else if (this.callingHorse || this._horseNavigator?.state === 'planning') {
+      const navigation = this._horseNavigator ||= new HorseNavigator(this);
+      if (!['coming','planning'].includes(navigation.state)) navigation.request();
+      const message = navigation.update(dt);
+      if (message) out.messages.push(message);
     }
 
     this.gaitPhase += dt * (this.isMoving ? (this.isGalloping ? 12.5 : 8.5) * (0.4 + 0.6 * clamp(this.currentSpeed / 140, 0, 1.3)) : 0);
@@ -1842,23 +1937,23 @@ export class WorldEngine {
     // Update active Boss Special Projectiles / Shockwaves / Fissures
     const c = this.build.computed;
     this._updateBossEffects(dt, out, c);
+    updateAdventurers(this, dt, elapsed, out);
 
     // Enemies Tactical AI, Multi-State Animation & Multi-Layer Player Defense (Evasion -> Block -> Armor -> Thorns)
     for (const e of this.enemies) {
+      if (this.coopGuest) { e.animTimer = (e.animTimer || 0) + dt; continue; }
       if (!e.alive) {
         e.respawnTimer -= dt;
         if (e.respawnTimer <= 0) {
+          if (!this.worldMap.isDungeon && !canRespawnEnemy(this.worldMap, e, {
+            colliders: this.colliders, campfires: e.isBoss ? [] : this.campfires,
+            ...(e.isBoss ? { bossArenas: [], roadClearance: 0, sanctuaryRadius: 0 } : {}),
+            player: this, peers: this.remotePlayers, adventurers: this.adventurers, camera: this.renderCamera
+          })) {
+            e.respawnTimer = 2; continue;
+          }
           e.alive = true;
-          e.hp = e.maxHp;
-          e.x = e.homeX;
-          e.y = e.homeY;
-          e.stunTimer = 0;
-          e.bleedTimer = 0;
-          e.windup = 0;
-          e.strikeTimer = 0;
-          e.specialWindup = false;
-          e.specialActive = false;
-          e.animState = 'idle';
+          this._resetEnemy(e);
         }
         continue;
       }
@@ -1870,7 +1965,22 @@ export class WorldEngine {
         e.strikeTimer = Math.max(0, e.strikeTimer - dt);
         if (e.strikeTimer === 0) e.specialActive = false;
       }
-      if (e.isBoss && e.specialCooldown > 0) e.specialCooldown = Math.max(0, e.specialCooldown - dt);
+      if (e.isBoss) {
+        if (e.specialCooldown > 0) e.specialCooldown = Math.max(0, e.specialCooldown - dt);
+        e.stunImmuneTimer = Math.max(0, (e.stunImmuneTimer || 0) - dt);
+        this._updateBossPhase(e);
+      }
+      if (e.isBoss && e.returningHome) {
+        const d = Math.hypot(e.homeX - e.x, e.homeY - e.y);
+        if (d < 2) { e.returningHome = false; e.moving = false; }
+        else {
+          e.dirX = (e.homeX - e.x) / d; e.dirY = (e.homeY - e.y) / d;
+          const step = Math.min(d, e.speed * .7 * dt);
+          e.moving = this._stepBoss(e, e.dirX * step, e.dirY * step, true);
+        }
+        e.animState = e.moving ? 'walk' : 'idle';
+        continue;
+      }
 
       if (e.stunTimer > 0) {
         e.stunTimer = Math.max(0, e.stunTimer - dt);
@@ -1889,67 +1999,89 @@ export class WorldEngine {
           this._spawnFloatingText(e.x, e.y - 24, `-${Math.round(e.bleedDps * 0.5)} BLD`, 0.96, 0.28, 0.35, 10);
         }
         if (e.hp <= 0) {
-          e.hp = 0;
-          e.alive = false;
-          e.respawnTimer = e.isBoss ? 45 : 22;
-          this.kills++;
-          out.xpGained += e.xpReward;
-          out.messages.push(`${e.name} succumbed to Bleed! +${e.xpReward} XP`);
+          const reward = this._defeatEnemy(e);
+          out.xpGained += reward.xp;
+          if (reward.msg) out.messages.push(reward.msg);
           continue;
         }
       }
 
-      const dx = this.x - e.x;
-      const dy = this.y - e.y;
+      if (e.isBoss) this._updateBossPhase(e);
+      let victim = null;
+      let nearest = (this.x - e.x) ** 2 + (this.y - e.y) ** 2;
+      for (const peer of this.remotePlayers) {
+        if (peer.scene !== (this.sceneId || 'surface') || (Number.isFinite(peer.hp) && peer.hp <= 0)) continue;
+        const distance = (peer.x - e.x) ** 2 + (peer.y - e.y) ** 2;
+        if (distance < nearest) { nearest = distance; victim = peer; }
+      }
+      if (!e.isBoss) for (const a of this.adventurers) {
+        if (a.hp <= 0) continue;
+        const distance = (a.x - e.x) ** 2 + (a.y - e.y) ** 2;
+        if (distance < nearest && distance < (e.aggroRange + 50) ** 2) { nearest = distance; victim = { ...a, isPatrol: true }; }
+      }
+      if (!e.isBoss && !e.bleedTimer && nearest > 1100 ** 2) { e.moving = false; continue; }
+      const dx = (victim ? victim.x : this.x) - e.x;
+      const dy = (victim ? victim.y : this.y) - e.y;
       const dist = Math.hypot(dx, dy);
+      const ranged = !e.isBoss && CREATURE_CATALOG[e.kind]?.role === 'ranged';
+      if (e.isBoss) {
+        const profile = getBossCombatProfile(e);
+        e.engaged ||= e.hp < e.maxHp || dist < e.aggroRange;
+        const participants = [this, ...this.remotePlayers.filter(p => p.scene === (this.sceneId || 'surface') && !(Number.isFinite(p.hp) && p.hp <= 0))];
+        const atArena = participants.some(p => Math.hypot(p.x - e.homeX, p.y - e.homeY) < profile.leash + 80);
+        e.disengageTimer = e.engaged && !atArena ? (e.disengageTimer || 0) + dt : 0;
+        if (e.disengageTimer > 3 || Math.hypot(e.x - e.homeX, e.y - e.homeY) > profile.leash + 30) {
+          this._returnBossToArena(e);
+          continue;
+        }
+      }
+      if (!e.isBoss && e.homeRadius && Math.hypot(e.x - e.homeX, e.y - e.homeY) > e.homeRadius * .94 && dist > e.atkRange) {
+        const homeDistance = Math.hypot(e.homeX - e.x, e.homeY - e.y);
+        e.windup = 0;
+        e.moving = this._moveEnemy(e, (e.homeX - e.x) / homeDistance * e.speed * dt, (e.homeY - e.y) / homeDistance * e.speed * dt, true);
+        e.animState = e.moving ? 'walk' : 'idle';
+        continue;
+      }
 
       if (e.windup > 0) {
         e.windup -= dt;
         e.moving = false;
-        e.dirX = dx / Math.max(1, dist);
-        e.dirY = dy / Math.max(1, dist);
+        // The final 280 ms lock direction, so a sidestep can evade a cleave.
+        if (!e.isBoss || e.windup > .28) {
+          e.dirX = dx / Math.max(1, dist);
+          e.dirY = dy / Math.max(1, dist);
+          if (e.isBoss) { e.attackAimX = e.x + dx; e.attackAimY = e.y + dy; }
+        }
         if (e.windup <= 0) {
           e.strikeTimer = e.specialWindup ? 0.44 : 0.34;
           e.specialActive = e.specialWindup;
           if (e.specialWindup) {
-            this._triggerBossSpecial(e, out, c);
+            this._triggerBossSpecial(e, out, c, victim);
+            e.specialWindup = false;
+          } else if (ranged || e.kind === 'lich_boss') {
+            this._fireEnemyProjectile(e);
+          } else if (victim) {
+            const facingHit = !e.isBoss || dist < 12 || (dx * e.dirX + dy * e.dirY) / Math.max(1, dist) > .25;
+            if (dist <= e.atkRange + 30 && facingHit) {
+              if (victim.isPatrol) damageAdventurer(this, this.adventurers.find(a => a.id === victim.id), e.dmg);
+              else this.coopEvents.push({ kind: 'hurt', player: victim.id, damage: e.dmg, enemy: e.id });
+            }
             e.specialWindup = false;
           } else {
-            if (e.kind === 'lich_boss') {
-              // Ranged bone-lance projectile even on primary attack
-              this.bossEffects.push({
-                kind: 'bolt',
-                owner: e,
-                x: e.x,
-                y: e.y,
-                vx: e.dirX * 230,
-                vy: e.dirY * 230,
-                radius: 16,
-                dmg: e.dmg,
-                ch: '*',
-                r: 0.68,
-                g: 0.85,
-                b: 1.0,
-                age: 0,
-                life: 1.35,
-                hitPlayer: false
-              });
-            } else if (dist <= e.atkRange + 24) {
+            const facingHit = !e.isBoss || dist < 12 || (dx * e.dirX + dy * e.dirY) / Math.max(1, dist) > .25;
+            if (dist <= e.atkRange + 24 && facingHit) {
               this._resolvePlayerDamage(e, e.dmg, out, c);
             }
           }
-          e.atkCooldown = e.isBoss ? 1.45 : 1.35;
+          e.atkCooldown = e.isBoss ? (e.comboRemaining > 0 ? .48 : getBossCombatProfile(e).recovery) : 1.35;
         }
       } else if (dist < e.aggroRange && !e.isBoss) {
         e.dirX = dx / Math.max(1, dist);
         e.dirY = dy / Math.max(1, dist);
-        if (dist > e.atkRange * 0.85) {
-          const step = e.speed * dt;
-          if (!this.worldMap.isCliffBlocked(e.x + e.dirX * step, e.y + e.dirY * step)) {
-            e.x += e.dirX * step;
-            e.y += e.dirY * step;
-          }
-          e.moving = true;
+        if (dist > e.atkRange * 0.85 || (ranged && dist < 72)) {
+          const step = e.speed * dt * (ranged && dist < 72 ? -0.65 : 1);
+          e.moving = this._moveEnemy(e, e.dirX * step, e.dirY * step);
+          if (ranged && dist < 72 && e.atkCooldown <= 0) e.windup = e.windupMax;
         } else {
           e.moving = false;
           if (e.atkCooldown <= 0) {
@@ -1957,64 +2089,47 @@ export class WorldEngine {
             e.windup = e.windupMax;
           }
         }
-      } else if (e.isBoss && (e.hp < e.maxHp || dist < 115 || e.kind === 'spider_boss')) {
+      } else if (e.isBoss && e.engaged) {
         e.dirX = dx / Math.max(1, dist);
         e.dirY = dy / Math.max(1, dist);
-        if (e.kind === 'spider_boss' && dist < 240) {
+        const profile = getBossCombatProfile(e);
+        if (e.kind === 'spider_boss' && dist < 270) {
           e.webCooldown = (e.webCooldown || 0) - dt;
           if (e.webCooldown <= 0) {
-            e.webCooldown = 4.2;
-            this.cobwebs.push({
-              x: this.x + (this.rng() - 0.5) * 32,
-              y: this.y + (this.rng() - 0.5) * 24,
-              radius: 36,
-              age: 0,
-              life: 14.0
-            });
-            this._spawnParticles(e.x, e.y, 14, '*', 12, 0.72, 0.92, 1.0, 125);
+            e.webCooldown = e.enraged ? 5 : 7;
+            // Webs form behind the victim, never an unavoidable instant slow.
+            this.cobwebs.push({ x: (victim?.x ?? this.x) - e.dirX * 48,
+              y: (victim?.y ?? this.y) - e.dirY * 48, radius: 28, age: 0, life: 10 });
           }
         }
-        const specialRange = e.kind === 'lich_boss' || e.kind === 'dragon' ? e.atkRange * 1.65 : e.atkRange * 1.25;
-        if (e.specialCooldown <= 0 && dist <= specialRange && e.atkCooldown <= 0) {
-          e.moving = false;
-          e.specialWindup = true;
-          e.windup = e.windupMax * 1.18;
-          e.specialCooldown = e.kind === 'lich_boss' ? 5.0 : 5.8;
-          const labels = {
-            warden_boss: 'WHIRLWIND!',
-            dragon: 'ASHEN BREATH!',
-            spider_boss: 'VENOM BARRAGE!',
-            lich_boss: 'BONE NOVA!',
-            golem_boss: 'SEISMIC SLAM!',
-            hydra_boss: 'TIDAL VENOM!',
-            reaper_boss: 'SOLAR JUDGEMENT!',
-            behemoth_boss: 'ASTRAL SUPERNOVA!'
-          };
-          this._spawnFloatingText(e.x, e.y - 46, labels[e.kind] || 'SURGE!', 1.0, 0.55, 0.25, 11);
-        } else if (dist < 320 && dist > e.atkRange * 0.85) {
+        if (e.atkCooldown > 0) {
+          if (e.strikeTimer > .08) e.moving = false;
+          else this._repositionBoss(e, dt, dx, dy, dist);
+        } else if (e.comboRemaining > 0 && dist <= e.atkRange + 16) {
+          e.comboRemaining--;
+          this._startBossAttack(e, false, victim, true);
+        } else if (e.specialCooldown <= 0 && dist <= profile.range) {
+          e.comboRemaining = 0;
+          this._startBossAttack(e, true, victim);
+        } else if (dist <= e.atkRange * .9) {
+          this._startBossAttack(e, false, victim);
+        } else if (dist < profile.leash + 100) {
+          e.comboRemaining = 0;
           const step = e.speed * dt;
-          if (!this.worldMap.isCliffBlocked(e.x + e.dirX * step, e.y + e.dirY * step)) {
-            e.x += e.dirX * step;
-            e.y += e.dirY * step;
-          }
-          e.moving = true;
+          e.moving = this._stepBoss(e, e.dirX * step, e.dirY * step);
           if (Math.floor(e.animTimer * 3.5) !== Math.floor((e.animTimer - dt) * 3.5)) {
-            this._emitGrassImpulse(e.x, e.y + 8, e.dirX, e.dirY, 34, e.kind === 'golem_boss' ? 14 : 9, 0.9, false);
+            this._emitGrassImpulse(e.x, e.y + 8, e.dirX, e.dirY, 34, e.kind === 'golem_boss' ? 14 : 9, .9, false);
           }
         } else {
-          e.moving = false;
-          if (e.atkCooldown <= 0 && dist <= e.atkRange + 14) {
-            e.specialWindup = false;
-            e.windup = e.windupMax;
-          }
+          this._patrolBossArena(e, dt);
         }
       } else {
         e.moving = false;
         const hd = Math.hypot(e.homeX - e.x, e.homeY - e.y);
-        if (hd > 18) {
-          e.x += ((e.homeX - e.x) / hd) * e.speed * 0.5 * dt;
-          e.y += ((e.homeY - e.y) / hd) * e.speed * 0.5 * dt;
-          e.moving = true;
+        if (e.isBoss) {
+          this._patrolBossArena(e, dt);
+        } else if (hd > 18) {
+          e.moving = this._moveEnemy(e, ((e.homeX - e.x) / hd) * e.speed * .5 * dt, ((e.homeY - e.y) / hd) * e.speed * .5 * dt, true);
         }
       }
 
@@ -2030,31 +2145,25 @@ export class WorldEngine {
                 : 'idle';
     }
 
-    // Living MMORPG Adventurers wandering cleanly
-    for (const a of this.adventurers) {
-      const ang = elapsed * 0.35 + a.phase;
-      const tx = a.homeX + Math.cos(ang) * 75;
-      const ty = a.homeY + Math.sin(ang * 0.8) * 55;
-      const adx = tx - a.x;
-      const ady = ty - a.y;
-      const ad = Math.hypot(adx, ady);
-      if (ad > 4) {
-        a.dirX = adx / ad;
-        a.dirY = ady / ad;
-        a.x += a.dirX * 42 * dt;
-        a.y += a.dirY * 42 * dt;
-        a.moving = true;
-      } else {
-        a.moving = false;
-      }
-      if (a.slashTimer > 0) a.slashTimer = Math.max(0, a.slashTimer - dt);
-    }
-
     return out;
+  }
+
+  _moveEnemy(e, dx, dy, returning = false) {
+    const nx = e.x + dx, ny = e.y + dy;
+    if (!returning && e.isBoss && Math.hypot(nx - e.homeX, ny - e.homeY) > getBossCombatProfile(e).leash) return false;
+    if (!returning && !e.isBoss && e.homeRadius && Math.hypot(nx - e.homeX, ny - e.homeY) > e.homeRadius) return false;
+    const valid = (x, y) => canPatrolStand(this, x, y, e.isBoss ? 14 : 9)
+      && (e.isBoss || !(this.worldMap.settlements || []).some(s => Math.hypot(x - s.x, y - s.y) < s.radius * .8));
+    if (valid(nx, ny)) { e.x = nx; e.y = ny; return true; }
+    if (valid(nx, e.y)) { e.x = nx; return true; }
+    if (valid(e.x, ny)) { e.y = ny; return true; }
+    return false;
   }
 
   _resolvePlayerDamage(sourceEnemy, rawDmg, out, c) {
     this.combatTimer = 6.5;
+    // A fan can overlap at its source; one impact must not become five instant hits.
+    if (sourceEnemy?.isBoss && this.bossImpactCooldown > 0) return 0;
     if (this.evadeIframeTimer > 0 || this.rng() * 100 < c.evasion) {
       this._spawnFloatingText(this.x, this.y - 34, 'EVADED!', 0.45, 0.96, 0.88, 11);
       return 0;
@@ -2078,6 +2187,7 @@ export class WorldEngine {
       this._spawnFloatingText(this.x, this.y - 38, `GUARDED -${absorbed}`, 0.48, 0.86, 1.0, 10);
     }
     if (taken > 0) {
+      if (sourceEnemy?.isBoss) this.bossImpactCooldown = .32;
       this.hp = Math.max(0, this.hp - taken);
       out.damageToPlayer += taken;
       this._spawnFloatingText(this.x, this.y - 24, `-${taken}`, 1.0, 0.25, 0.25, 12);
@@ -2090,299 +2200,78 @@ export class WorldEngine {
     return taken;
   }
 
-  _triggerBossSpecial(e, out, c) {
-    const baseAng = Math.atan2(this.y - e.y, this.x - e.x);
-    if (e.kind === 'warden_boss') {
-      // 360° Whirlwind Cleave ring
-      this.bossEffects.push({
-        kind: 'ring',
-        owner: e,
-        x: e.x,
-        y: e.y,
-        maxRadius: 96,
-        dmg: Math.round(e.dmg * 1.45),
-        ch: '/',
-        r: 1.0,
-        g: 0.48,
-        b: 0.22,
-        age: 0,
-        life: 0.48,
-        hitPlayer: false
-      });
-      this._emitGrassImpulse(e.x, e.y, 0, 0, 96, 18, 1.15, true);
-      this.shakeIntensity = Math.max(this.shakeIntensity, 4.5);
-      this._spawnParticles(e.x, e.y, 18, '/', 13, 1.0, 0.65, 0.3, 160);
-    } else if (e.kind === 'dragon') {
-      // Sweeping 5-bolt Ashen Fire Breath Cone
-      for (let i = -2; i <= 2; i++) {
-        const a = baseAng + i * 0.22;
-        this.bossEffects.push({
-          kind: 'bolt',
-          owner: e,
-          x: e.x + Math.cos(a) * 26,
-          y: e.y + Math.sin(a) * 26,
-          vx: Math.cos(a) * 240,
-          vy: Math.sin(a) * 240,
-          radius: 22,
-          dmg: Math.round(e.dmg * 1.25),
-          ch: i % 2 === 0 ? '#' : '*',
-          r: 1.0,
-          g: 0.36,
-          b: 0.12,
-          age: 0,
-          life: 0.95,
-          hitPlayer: false
-        });
-      }
-      this._emitGrassImpulse(e.x + Math.cos(baseAng) * 55, e.y + Math.sin(baseAng) * 55, Math.cos(baseAng), Math.sin(baseAng), 72, 16, 1.05, true);
-      this.shakeIntensity = Math.max(this.shakeIntensity, 5.0);
-    } else if (e.kind === 'spider_boss') {
-      // Venom Silk Barrage (3 fan projectiles + fresh snare)
-      for (let i = -1; i <= 1; i++) {
-        const a = baseAng + i * 0.28;
-        this.bossEffects.push({
-          kind: 'bolt',
-          owner: e,
-          x: e.x,
-          y: e.y,
-          vx: Math.cos(a) * 255,
-          vy: Math.sin(a) * 255,
-          radius: 17,
-          dmg: Math.round(e.dmg * 1.15),
-          ch: 'x',
-          r: 0.72,
-          g: 0.95,
-          b: 0.55,
-          age: 0,
-          life: 1.05,
-          hitPlayer: false
-        });
-      }
-      this._spawnParticles(e.x, e.y, 16, '*', 11, 0.75, 0.95, 1.0, 145);
-    } else if (e.kind === 'lich_boss') {
-      // Cinderbone Nova Ring + 6 Orbiting Bone-Bolts!
-      this.bossEffects.push({
-        kind: 'ring',
-        owner: e,
-        x: e.x,
-        y: e.y,
-        maxRadius: 138,
-        dmg: Math.round(e.dmg * 1.3),
-        ch: '+',
-        r: 0.58,
-        g: 0.85,
-        b: 1.0,
-        age: 0,
-        life: 0.72,
-        hitPlayer: false
-      });
-      for (let s = 0; s < 6; s++) {
-        const a = (s / 6) * Math.PI * 2 + (e.animTimer || 0) * 0.5;
-        this.bossEffects.push({
-          kind: 'bolt',
-          owner: e,
-          x: e.x,
-          y: e.y,
-          vx: Math.cos(a) * 195,
-          vy: Math.sin(a) * 195,
-          radius: 15,
-          dmg: Math.round(e.dmg * 1.05),
-          ch: '✦',
-          r: 0.75,
-          g: 0.65,
-          b: 1.0,
-          age: 0,
-          life: 1.25,
-          hitPlayer: false
-        });
-      }
-      this.shakeIntensity = Math.max(this.shakeIntensity, 4.2);
-      this._spawnParticles(e.x, e.y, 20, '+', 12, 0.65, 0.88, 1.0, 155);
-    } else if (e.kind === 'golem_boss') {
-      // Seismic Fissure Slam (Shockwave Ring + 3 Shattering Earth Fissures + Flying Rocks!)
-      this.bossEffects.push({
-        kind: 'ring',
-        owner: e,
-        x: e.x,
-        y: e.y,
-        maxRadius: 125,
-        dmg: Math.round(e.dmg * 1.45),
-        ch: '^',
-        r: 1.0,
-        g: 0.58,
-        b: 0.16,
-        age: 0,
-        life: 0.58,
-        hitPlayer: false
-      });
-      for (let i = -1; i <= 1; i++) {
-        const a = baseAng + i * 0.34;
-        this.bossEffects.push({
-          kind: 'bolt',
-          owner: e,
-          x: e.x,
-          y: e.y,
-          vx: Math.cos(a) * 215,
-          vy: Math.sin(a) * 215,
-          radius: 20,
-          dmg: Math.round(e.dmg * 1.2),
-          ch: '#',
-          r: 0.95,
-          g: 0.45,
-          b: 0.15,
-          age: 0,
-          life: 1.05,
-          hitPlayer: false
-        });
-      }
-      this._emitGrassImpulse(e.x, e.y, 0, 0, 125, 22, 1.35, true);
-      this.shakeIntensity = Math.max(this.shakeIntensity, 7.0);
-      this._spawnParticles(e.x, e.y, 22, '#', 14, 0.98, 0.55, 0.22, 170);
-    } else if (e.kind === 'hydra_boss') {
-      // Triple Acidic Fang Volley + Tidal Surge Ring!
-      this.bossEffects.push({
-        kind: 'ring',
-        owner: e,
-        x: e.x,
-        y: e.y,
-        maxRadius: 118,
-        dmg: Math.round(e.dmg * 1.35),
-        ch: '~',
-        r: 0.35,
-        g: 0.95,
-        b: 0.85,
-        age: 0,
-        life: 0.62,
-        hitPlayer: false
-      });
-      const count = e.enraged ? 5 : 3;
-      const half = Math.floor(count / 2);
-      for (let i = -half; i <= half; i++) {
-        const a = baseAng + i * 0.24;
-        this.bossEffects.push({
-          kind: 'bolt',
-          owner: e,
-          x: e.x + Math.cos(a) * 20,
-          y: e.y + Math.sin(a) * 20,
-          vx: Math.cos(a) * 245,
-          vy: Math.sin(a) * 245,
-          radius: 18,
-          dmg: Math.round(e.dmg * 1.15),
-          ch: 'o',
-          r: 0.42,
-          g: 1.0,
-          b: 0.62,
-          age: 0,
-          life: 1.15,
-          hitPlayer: false
-        });
-      }
-      this.shakeIntensity = Math.max(this.shakeIntensity, 4.5);
-    } else if (e.kind === 'reaper_boss') {
-      // Malphas Solar Cross Beams + Judgment Ring!
-      this.bossEffects.push({
-        kind: 'ring',
-        owner: e,
-        x: e.x,
-        y: e.y,
-        maxRadius: 132,
-        dmg: Math.round(e.dmg * 1.38),
-        ch: '✦',
-        r: 1.0,
-        g: 0.65,
-        b: 0.18,
-        age: 0,
-        life: 0.65,
-        hitPlayer: false
-      });
-      const dirs = e.enraged ? 6 : 4;
-      for (let i = 0; i < dirs; i++) {
-        const a = baseAng + (i / dirs) * Math.PI * 2;
-        this.bossEffects.push({
-          kind: 'bolt',
-          owner: e,
-          x: e.x,
-          y: e.y,
-          vx: Math.cos(a) * 265,
-          vy: Math.sin(a) * 265,
-          radius: 18,
-          dmg: Math.round(e.dmg * 1.2),
-          ch: '/',
-          r: 1.0,
-          g: 0.78,
-          b: 0.24,
-          age: 0,
-          life: 1.1,
-          hitPlayer: false
-        });
-      }
-      this.shakeIntensity = Math.max(this.shakeIntensity, 5.5);
-    } else if (e.kind === 'behemoth_boss') {
-      // Pale Sovereign Astral Supernova + 8-Way Starburst!
-      this.bossEffects.push({
-        kind: 'ring',
-        owner: e,
-        x: e.x,
-        y: e.y,
-        maxRadius: 155,
-        dmg: Math.round(e.dmg * 1.45),
-        ch: '*',
-        r: 0.52,
-        g: 0.92,
-        b: 1.0,
-        age: 0,
-        life: 0.72,
-        hitPlayer: false
-      });
-      const stars = e.enraged ? 10 : 8;
-      for (let i = 0; i < stars; i++) {
-        const a = (i / stars) * Math.PI * 2 + (e.animTimer || 0) * 0.4;
-        this.bossEffects.push({
-          kind: 'bolt',
-          owner: e,
-          x: e.x,
-          y: e.y,
-          vx: Math.cos(a) * 235,
-          vy: Math.sin(a) * 235,
-          radius: 18,
-          dmg: Math.round(e.dmg * 1.18),
-          ch: '✦',
-          r: 0.55,
-          g: 0.94,
-          b: 1.0,
-          age: 0,
-          life: 1.35,
-          hitPlayer: false
-        });
-      }
-      this.shakeIntensity = Math.max(this.shakeIntensity, 6.8);
-      this._emitGrassImpulse(e.x, e.y, 0, 0, 145, 24, 1.3, true);
-    }
+  _fireEnemyProjectile(e) {
+    const arrow = e.kind === 'skeleton_archer';
+    const fire = e.kind === 'ember_imp';
+    const tint = arrow ? [0.92, 0.82, 0.57] : fire ? [1, 0.40, 0.12] : e.kind === 'cultist' ? [0.76, 0.49, 1] : [0.52, 0.86, 1];
+    const speed = arrow ? 265 : fire ? 190 : 215;
+    this.bossEffects.push({ kind: 'bolt', owner: e, x: e.x + e.dirX * 12, y: e.y + e.dirY * 12,
+      vx: e.dirX * speed, vy: e.dirY * speed, radius: arrow ? 10 : 13, dmg: e.dmg,
+      ch: arrow ? (Math.abs(e.dirX) > Math.abs(e.dirY) ? '-' : '|') : fire ? '*' : 'o',
+      r: tint[0], g: tint[1], b: tint[2], age: 0, life: 1.6, hitPlayer: false });
+  }
+
+  _triggerBossSpecial(e, out, c, victim = null) {
+    const target = {
+      x: Number.isFinite(e.attackAimX) ? e.attackAimX : (victim?.x ?? this.x),
+      y: Number.isFinite(e.attackAimY) ? e.attackAimY : (victim?.y ?? this.y)
+    };
+    this.bossEffects.push(...createBossSpecialEffects(e, target));
+    e.bossCastCount = (e.bossCastCount || 0) + 1;
+    e.specialCooldown = bossSpecialCooldown(e);
+    e.comboRemaining = 0;
+    this.shakeIntensity = Math.max(this.shakeIntensity, e.kind === 'golem_boss' || e.kind === 'behemoth_boss' ? 7 : 4.5);
+    this._emitGrassImpulse(e.x, e.y, e.dirX, e.dirY, 110, 19, 1.15, true);
   }
 
   _updateBossEffects(dt, out, c) {
+    this.bossImpactCooldown = Math.max(0, (this.bossImpactCooldown || 0) - dt);
+    this._bossEffectClock = (this._bossEffectClock || 0) + dt;
+    this._bossPeerImpactUntil ||= new Map();
     for (let i = this.bossEffects.length - 1; i >= 0; i--) {
       const fx = this.bossEffects[i];
-      fx.age += dt;
-      if (fx.age >= fx.life) {
-        this.bossEffects.splice(i, 1);
-        continue;
+      if (fx.life <= 0 || fx.owner?.alive === false) { this.bossEffects.splice(i, 1); continue; }
+      let step = dt;
+      if (fx.delay > 0) {
+        const wait = Math.min(step, fx.delay);
+        fx.delay = Math.max(0, fx.delay - wait);
+        step -= wait;
+        if (step <= 0) continue;
       }
-      if (fx.kind === 'bolt') {
-        fx.x += fx.vx * dt;
-        fx.y += fx.vy * dt;
-        if (!fx.hitPlayer && Math.hypot(fx.x - this.x, fx.y - this.y) <= fx.radius) {
+      step = Math.min(step, Math.max(0, fx.life - fx.age));
+      const oldAge = fx.age, ax = fx.x, ay = fx.y;
+      fx.age = Math.min(fx.life, fx.age + step);
+      if (fx.kind === 'bolt') { fx.x += fx.vx * step; fx.y += fx.vy * step; }
+      // Sweep both projectiles and expanding wave fronts across the frame.
+      // This also keeps damage aligned at low FPS instead of tunnelling past.
+      const hits = (x, y, extra = 0) => {
+        if (fx.kind === 'bolt') return distanceToSegment(x, y, ax, ay, fx.x, fx.y) <= fx.radius + extra;
+        if (fx.kind !== 'ring') return false;
+        const d = Math.hypot(x - fx.x, y - fx.y);
+        return d >= oldAge / fx.life * fx.maxRadius - 16 - extra
+          && d <= fx.age / fx.life * fx.maxRadius + 16 + extra;
+      };
+      if (!this.coopGuest) {
+        if (!fx.hitPlayer && hits(this.x, this.y)) {
           fx.hitPlayer = true;
           this._resolvePlayerDamage(fx.owner, fx.dmg, out, c);
         }
-      } else if (fx.kind === 'ring') {
-        const curR = (fx.age / fx.life) * fx.maxRadius;
-        const d = Math.hypot(this.x - fx.x, this.y - fx.y);
-        if (!fx.hitPlayer && Math.abs(d - curR) < 22) {
-          fx.hitPlayer = true;
-          this._resolvePlayerDamage(fx.owner, fx.dmg, out, c);
+        for (const a of this.adventurers) {
+          if (a.hp <= 0 || fx._npcHits?.has(a.id) || !hits(a.x, a.y, 7)) continue;
+          (fx._npcHits ||= new Set()).add(a.id);
+          damageAdventurer(this, a, fx.dmg);
+        }
+        for (const peer of this.remotePlayers) {
+          if (peer.scene !== (this.sceneId || 'surface') || (Number.isFinite(peer.hp) && peer.hp <= 0) || fx._peerHits?.has(peer.id) || !hits(peer.x, peer.y)) continue;
+          (fx._peerHits ||= new Set()).add(peer.id);
+          if (fx.owner?.isBoss) {
+            if ((this._bossPeerImpactUntil.get(peer.id) || 0) > this._bossEffectClock) continue;
+            this._bossPeerImpactUntil.set(peer.id, this._bossEffectClock + .32);
+          }
+          this.coopEvents.push({ kind: 'hurt', player: peer.id, damage: fx.dmg });
         }
       }
+      if (fx.age >= fx.life) this.bossEffects.splice(i, 1);
     }
   }
 
@@ -2391,6 +2280,37 @@ export class WorldEngine {
    */
   render(renderer, cam, elapsed) {
     renderer.beginFrame();
+    this._visualMotion ||= new VisualMotion();
+    const heroMotion = this._visualMotion.sample(this, elapsed, { moving: this.isMoving, yaw: this.yaw, mounted: this.isMounted, referenceSpeed: this.isMounted ? 180 : 105 });
+    const horseStatus = this.getHorseStatus();
+    const horseMoving = this.isMounted ? this.isMoving : horseStatus.speed > 3;
+    const horseGallop = this.isMounted ? this.gallopBlend : clamp((horseStatus.speed - 80) / 130, 0, 1);
+    this._horseVisualActor ||= {};
+    const horseMotion = this._visualMotion.sample(this._horseVisualActor, elapsed, {
+      x: this.horseX, y: this.horseY, moving: horseMoving,
+      yaw: this.horseYaw, mounted: true, referenceSpeed: 180
+    });
+    for (const actor of [...this.enemies, ...this.adventurers, ...(this.remotePlayers || [])]) {
+      Object.assign(actor, this._visualMotion.sample(actor, elapsed, {
+        yaw: actor.yaw ?? Math.atan2(actor.dirY ?? 0, actor.dirX ?? 1),
+        referenceSpeed: actor.speed || (actor.mounted ? 150 : 75)
+      }));
+    }
+    const footFrame = getHeroModelFrame();
+    const horseFrame = getHeroModelFrame({ isMounted: this.isMounted, showMountBody: true });
+    this.renderCamera = { ...cam };
+    const worldQueue = new WorldRenderQueue();
+    renderer.queueWorldObject = (y, emit) => worldQueue.add(y, emit);
+    // Old render adapters can still request the legacy field. The live renderer
+    // uses symbol tiles and no longer needs these 24 MB of whole-map arrays.
+    if (!renderer.setTerrain && !this._grassState) {
+      this._grassState = new Uint8Array(this._gDim * this._gDim);
+      this._grassZ = new Float32Array(this._gDim * this._gDim);
+      this._grassSlope = new Int8Array(this._gDim * this._gDim);
+      this._waterState = new Uint8Array(this._wDim * this._wDim);
+      this._waterFlowVx = new Float32Array(this._wDim * this._wDim);
+      this._waterFlowVy = new Float32Array(this._wDim * this._wDim);
+    }
 
     const viewW = cam.vw / cam.zoom;
     const viewH = cam.vh / (cam.zoom * WORLD_TILT_Y);
@@ -2398,14 +2318,31 @@ export class WorldEngine {
     const maxX = cam.x + viewW * 0.51;
     const minY = cam.y - viewH * 0.52 - 55;
     const maxY = cam.y + viewH * 0.52 + 75;
+    // Sunward objects can cast into the viewport while their bodies are outside
+    // it. Keep this separate from visible water/FX bounds and terrain tile LOD.
+    const shadowReach = renderer.gl && renderer.drawLitGlyph ? 320 : 0;
+    const castMinX = minX - shadowReach, castMinY = minY - shadowReach;
+    const castMaxX = maxX + shadowReach * .25, castMaxY = maxY + shadowReach * .25;
 
     const toScreenX = (wx) => (wx - cam.x) * cam.zoom + cam.vw * 0.5;
     const toScreenY = (wy, wz = 0) => ((wy - cam.y) * WORLD_TILT_Y - wz * LIFT_Z) * cam.zoom + cam.vh * 0.5;
     const lp = this.getLanternPos();
     const gScale = cam.zoom * (cam.glyphScale || 1.0);
+    renderer.sceneTime = elapsed;
+    renderer.damageTint = Math.max(0, 0.30 - this.hp / this.build.computed.maxHp) * 1.8;
+    renderer.lightning = this.lightningFlash;
+    if (renderer.setLights) {
+      const lights = [{ x: toScreenX(lp.x), y: toScreenY(lp.y, lp.z || 22), radius: 190 * cam.zoom, color: [1, 0.58, 0.22], strength: 0.7 }];
+      for (const cf of this.campfires) {
+        if (cf.x < minX - 200 || cf.x > maxX + 200 || cf.y < minY - 200 || cf.y > maxY + 200) continue;
+        lights.push({ x: toScreenX(cf.x), y: toScreenY(cf.y, this.worldMap.getTerrainZ(cf.x, cf.y)), radius: 230 * cam.zoom, color: [1, 0.38, 0.09], strength: 0.9 + Math.sin(elapsed * 7 + cf.x) * 0.08 });
+      }
+      renderer.setLights(lights.slice(0, 8));
+    }
     const slashProgress = this.slashTimer > 0 ? 1.0 - this.slashTimer / this.slashDuration : 0;
-    const entityLod = clamp(cam.zoom / 1.12, 0.5, 1.0);
-    const propLod = clamp(cam.zoom / 1.18, 0.44, 1.0);
+    const quality = QUALITY[this.quality] || QUALITY.high;
+    const entityLod = clamp(cam.zoom / 1.12, 0.5, 1.0) * quality.entities;
+    const propLod = clamp(cam.zoom / 1.18, 0.44, 1.0) * quality.entities;
     const lodTier = Math.round(propLod * 4);
     const scaledSprite = (bCols, bRows, bCell) => {
       const cols = Math.max(20, Math.round(bCols * entityLod));
@@ -2419,7 +2356,7 @@ export class WorldEngine {
     };
 
     // 0. REACHABLE DISTANT HORIZON VISTA (Looming Pale Citadel, Crimson Obelisks & Elderwood Skyline!)
-    this._emitDistantHorizonVista(renderer, cam, minX, maxX, minY, toScreenX, gScale, elapsed);
+    if (cam.zoom < 0.75) this._emitDistantHorizonVista(renderer, cam, minX, maxX, minY, toScreenX, gScale, elapsed);
 
     // Gather directional 2.5D shadow casters (trees, boulders, monoliths, Hero, Horse & Mobs)
     const shadowCasters = [];
@@ -2433,16 +2370,20 @@ export class WorldEngine {
         shadowCasters.push({ x: b.x + 10, y: b.y + 10, rx: b.rx * 1.15, ry: b.ry * 0.85 });
       }
     }
-    shadowCasters.push({ x: this.x + 8, y: this.y + 12, rx: this.isMounted ? 26 : 15, ry: 12 });
+    shadowCasters.push({ x: this.x + 8, y: this.y + 12, rx: this.isMounted ? 33 : 12, ry: this.isMounted ? 13 : 9 });
+    if (!this.isMounted) shadowCasters.push({ x: this.horseX + 8, y: this.horseY + 10, rx: 33, ry: 12 });
     for (const e of this.enemies) {
       if (!e.alive || e.x < minX - 90 || e.x > maxX + 90 || e.y < minY - 90 || e.y > maxY + 90) continue;
       shadowCasters.push({ x: e.x + 10, y: e.y + 12, rx: e.kind === 'spider_boss' || e.kind === 'golem_boss' ? 40 : e.isBoss ? 32 : 15, ry: e.kind === 'spider_boss' || e.kind === 'golem_boss' ? 24 : e.isBoss ? 16 : 8 });
     }
 
+    renderer.setTerrain?.(this.worldMap, cam, elapsed, { x: this.x, y: this.y, radius: this.isMounted ? 25 : 17, rain: this.weatherMode === 'storm' ? 1 : 0 }, shadowCasters);
+
     // Physical Grass Collision Crushers (Download(4).mp4: parted & trampled radially around feet/hooves/bosses!)
     const grassCrushers = [{ x: this.x, y: this.y + 6, r: this.isMounted ? 26 : 17 }];
     if (!this.isMounted) grassCrushers.push({ x: this.horseX, y: this.horseY + 6, r: 22 });
     for (const a of this.adventurers) {
+      if (a.hp <= 0) continue;
       if (a.x > minX - 40 && a.x < maxX + 40 && a.y > minY - 40 && a.y < maxY + 40) {
         grassCrushers.push({ x: a.x, y: a.y + 5, r: a.mounted ? 22 : 16 });
       }
@@ -2461,12 +2402,15 @@ export class WorldEngine {
       }
     }
 
+    const shadowGrid = new SpatialGrid(80);
+    for (const caster of shadowCasters) shadowGrid.insert(caster);
     let _outShadow = 1.0;
     let _outWarm = 0.0;
     const computeShadowAndWarmth = (wx, wy) => {
       let shadow = 1.0;
-      for (let i = 0; i < shadowCasters.length; i++) {
-        const sc = shadowCasters[i];
+      const cellCasters = shadowGrid.at(wx, wy);
+      for (let i = 0; i < cellCasters.length; i++) {
+        const sc = cellCasters[i];
         const adx = wx - sc.x;
         if (adx <= -sc.rx || adx >= sc.rx) continue;
         const ady = wy - sc.y;
@@ -2499,10 +2443,10 @@ export class WorldEngine {
     this._emitReflectedMoonAndClouds(renderer, minX, maxX, minY, maxY, toScreenX, toScreenY, gScale, elapsed, cam.zoom);
 
     const wStep = 11.5;
-    const wx0 = Math.floor(Math.max(-4380, minX) / wStep);
-    const wx1 = Math.ceil(Math.min(4380, maxX) / wStep);
-    const wy0 = Math.floor(Math.max(-4380, minY) / wStep);
-    const wy1 = Math.ceil(Math.min(4380, maxY) / wStep);
+    const wx0 = Math.floor(Math.max((-WORLD_SIZE * .498), minX) / wStep);
+    const wx1 = Math.ceil(Math.min(WORLD_SIZE * .498, maxX) / wStep);
+    const wy0 = Math.floor(Math.max((-WORLD_SIZE * .498), minY) / wStep);
+    const wy1 = Math.ceil(Math.min(WORLD_SIZE * .498, maxY) / wStep);
     const poolX = this.worldMap.plungePoolX;
     const poolY = this.worldMap.plungePoolY;
     const waterOddFade = clamp((cam.zoom - 0.72) / 0.36, 0, 1);
@@ -2510,7 +2454,7 @@ export class WorldEngine {
     const wHalf = this._wHalf;
     const wDim = this._wDim;
 
-    for (let iy = wy0; iy <= wy1; iy++) {
+    if (!renderer.setTerrain) for (let iy = wy0; iy <= wy1; iy++) {
       const iyOdd = (iy & 1) !== 0;
       const wRowOff = (iy + wHalf) * wDim + wHalf;
       for (let ix = wx0; ix <= wx1; ix++) {
@@ -2595,7 +2539,7 @@ export class WorldEngine {
           cellScreenSize: g.cellScreenSize,
           alphaMult: 0.46,
           isReflection: true,
-          mirrorClipCheck: (rx, ry) => this.worldMap.isWater(rx, ry),
+          mirrorClipCheck: (rx, ry) => this.worldMap.isRenderWater(rx, ry),
           lanternPos: lp,
           elapsed,
           cacheKey: `wfb_r_${b.x}_${b.y}_${lodTier}`,
@@ -2621,7 +2565,7 @@ export class WorldEngine {
         cellScreenSize: g.cellScreenSize,
         alphaMult: 0.46,
         isReflection: true,
-        mirrorClipCheck: (rx, ry) => this.worldMap.isWater(rx, ry),
+        mirrorClipCheck: (rx, ry) => this.worldMap.isRenderWater(rx, ry),
         lanternPos: lp,
         elapsed,
         cacheKey: `ac_r_${c.x}_${c.y}_${lodTier}`,
@@ -2631,7 +2575,7 @@ export class WorldEngine {
 
     for (const t of this.trees) {
       if (t.x < minX - 80 || t.x > maxX + 80 || t.y < minY - 80 || t.y > maxY + 90) continue;
-      if (!this.worldMap.isWater(t.x, t.y + 34) && !this.worldMap.isWater(t.x, t.y + 18)) continue;
+      if (!this.worldMap.isRenderWater(t.x, t.y + 34) && !this.worldMap.isRenderWater(t.x, t.y + 18)) continue;
       const sc = t.scale || 1.0;
       const g = scaledProp(32, 36, 2.55);
       emitPureAscii3DProp({
@@ -2648,18 +2592,22 @@ export class WorldEngine {
         cellScreenSize: g.cellScreenSize,
         alphaMult: 0.62,
         isReflection: true,
-        mirrorClipCheck: (rx, ry) => this.worldMap.isWater(rx, ry),
+        mirrorClipCheck: (rx, ry) => this.worldMap.isRenderWater(rx, ry),
         lanternPos: lp,
         elapsed,
-        buildProp: (buf) => buildTree3D(buf, t, elapsed)
+        cacheKey: 'tree_' + t.kind + '_' + t.scale,
+        windSway: Math.sin(elapsed * 1.55 + t.x * 0.03) * 1.6 * sc,
+        fogColor: [0.12, 0.21, 0.28],
+        fogAmt: clamp((cam.y - t.y - 160) / 900, 0, 0.4),
+        buildProp: (buf) => buildTree3D(buf, t, 0)
       });
     }
 
     const hasWaterBelow = (wx, wy) =>
-      this.worldMap.isWater(wx, wy + 4) ||
-      this.worldMap.isWater(wx, wy + 22) ||
-      this.worldMap.isWater(wx, wy + 40) ||
-      this.worldMap.isWater(wx, wy + 56);
+      this.worldMap.isRenderWater(wx, wy + 4) ||
+      this.worldMap.isRenderWater(wx, wy + 22) ||
+      this.worldMap.isRenderWater(wx, wy + 40) ||
+      this.worldMap.isRenderWater(wx, wy + 56);
 
     // Mirrored 3D Skeletons, Wolves, All 8 Bosses, Hero Knight & Horse in Water!
     for (const e of this.enemies) {
@@ -2676,13 +2624,14 @@ export class WorldEngine {
           worldTiltY: WORLD_TILT_Y,
           cols: g.cols,
           rows: g.rows,
-          worldSpan: 44,
+          worldSpan: getEntityModelFrame(e).span,
           cellScreenSize: g.cellScreenSize,
           alphaMult: 0.72,
           isReflection: true,
-          mirrorClipCheck: (rx, ry) => this.worldMap.isWater(rx, ry),
+          mirrorClipCheck: (rx, ry) => this.worldMap.isRenderWater(rx, ry),
           lanternPos: lp,
           elapsed,
+          cacheKey: this.worldMap.seed + '_mob_' + e.id,
           buildModel: (buf) => buildBaseMob3D(buf, e, elapsed)
         });
       } else {
@@ -2699,13 +2648,14 @@ export class WorldEngine {
           worldTiltY: WORLD_TILT_Y,
           cols: g.cols,
           rows: g.rows,
-          worldSpan: isDragon ? 148 : isGolem ? 116 : isSpider ? 104 : 96,
+          worldSpan: getEntityModelFrame(e).span,
           cellScreenSize: g.cellScreenSize,
           alphaMult: 0.72,
           isReflection: true,
-          mirrorClipCheck: (rx, ry) => this.worldMap.isWater(rx, ry),
+          mirrorClipCheck: (rx, ry) => this.worldMap.isRenderWater(rx, ry),
           lanternPos: lp,
           elapsed,
+          cacheKey: this.worldMap.seed + '_boss_' + e.id,
           buildModel: (buf) => buildBoss3D(buf, e, elapsed)
         });
       }
@@ -2713,9 +2663,11 @@ export class WorldEngine {
 
     // Mirrored 3D Adventurers & Remote Multiplayer Peers in Water!
     for (const a of this.adventurers) {
+      if (a.hp <= 0) continue;
       if (a.x < minX - 80 || a.x > maxX + 80 || a.y < minY - 80 || a.y > maxY + 80) continue;
       if (!hasWaterBelow(a.x, a.y)) continue;
-      const g = scaledSprite(56, 56, 2.45);
+      const frame = getHeroModelFrame({ isMounted: a.mounted });
+      const g = scaledSprite(frame.cols, frame.rows, 2.45);
       emitPureAscii3DSprite({
         renderer,
         toScreenX,
@@ -2725,22 +2677,25 @@ export class WorldEngine {
         worldTiltY: WORLD_TILT_Y,
         cols: g.cols,
         rows: g.rows,
-        worldSpan: 86,
+        worldSpan: frame.span,
         cellScreenSize: g.cellScreenSize,
         alphaMult: 0.78,
         isReflection: true,
-        mirrorClipCheck: (rx, ry) => this.worldMap.isWater(rx, ry),
+        mirrorClipCheck: (rx, ry) => this.worldMap.isRenderWater(rx, ry),
         lanternPos: lp,
         elapsed,
+        cacheKey: this.worldMap.seed + '_adv_' + a.id + '_' + a.name,
         buildModel: (buf) => buildAdventurer3D(buf, a, elapsed)
       });
     }
 
     if (this.remotePlayers && this.remotePlayers.length > 0) {
       for (const rp of this.remotePlayers) {
+        if (rp.scene !== (this.sceneId || 'surface')) continue;
         if (rp.x < minX - 80 || rp.x > maxX + 80 || rp.y < minY - 80 || rp.y > maxY + 80) continue;
         if (!hasWaterBelow(rp.x, rp.y)) continue;
-        const g = scaledSprite(56, 56, 2.45);
+        const frame = getHeroModelFrame({ isMounted: rp.mounted });
+        const g = scaledSprite(frame.cols, frame.rows, 2.45);
         emitPureAscii3DSprite({
           renderer,
           toScreenX,
@@ -2750,20 +2705,22 @@ export class WorldEngine {
           worldTiltY: WORLD_TILT_Y,
           cols: g.cols,
           rows: g.rows,
-          worldSpan: 86,
+          worldSpan: frame.span,
           cellScreenSize: g.cellScreenSize,
           alphaMult: 0.78,
           isReflection: true,
-          mirrorClipCheck: (rx, ry) => this.worldMap.isWater(rx, ry),
+          mirrorClipCheck: (rx, ry) => this.worldMap.isRenderWater(rx, ry),
           lanternPos: lp,
           elapsed,
           buildModel: (buf) =>
             buildHeroKnight3D(buf, {
               facing: rp.facing || 'right',
-              headingYaw: rp.yaw || 0,
+              headingYaw: rp.visualYaw ?? rp.yaw ?? 0,
               isMounted: !!rp.mounted,
               isMoving: !!rp.moving,
-              gaitPhase: elapsed * 8,
+              gaitPhase: rp.visualGaitPhase,
+              moveBlend: rp.visualMove,
+              turnLean: rp.turnLean,
               gallopBlend: 0.5,
               slashProgress: rp.slash || 0,
               swordFx: rp.swordFx || 'steel',
@@ -2777,7 +2734,7 @@ export class WorldEngine {
     }
 
     if (hasWaterBelow(this.horseX, this.horseY)) {
-      const g = scaledSprite(62, 62, 2.55);
+      const g = scaledSprite(horseFrame.cols, horseFrame.rows, 2.55);
       emitPureAscii3DSprite({
         renderer,
         toScreenX,
@@ -2787,21 +2744,23 @@ export class WorldEngine {
         worldTiltY: WORLD_TILT_Y,
         cols: g.cols,
         rows: g.rows,
-        worldSpan: 102,
+        worldSpan: horseFrame.span,
         cellScreenSize: g.cellScreenSize,
         alphaMult: 0.78,
         isReflection: true,
-        mirrorClipCheck: (rx, ry) => this.worldMap.isWater(rx, ry),
+        mirrorClipCheck: (rx, ry) => this.worldMap.isRenderWater(rx, ry),
         lanternPos: lp,
         elapsed,
         buildModel: (buf) =>
           buildHeroKnight3D(buf, {
             facing: this.horseFacing,
-            headingYaw: this.horseYaw,
+            headingYaw: horseMotion.visualYaw,
             isMounted: this.isMounted,
-            isMoving: (this.isMounted && this.isMoving) || this.callingHorse,
-            gaitPhase: this.gaitPhase,
-            gallopBlend: this.gallopBlend,
+            isMoving: horseMoving,
+            gaitPhase: horseMotion.visualGaitPhase,
+            moveBlend: horseMotion.visualMove,
+            turnLean: horseMotion.turnLean,
+            gallopBlend: horseGallop,
             slashProgress: this.isMounted ? slashProgress : 0,
             swordFx: this.build.computed.swordFx,
             armorMaterial: this.build.computed.armorMaterial,
@@ -2813,7 +2772,7 @@ export class WorldEngine {
     }
 
     if (!this.isMounted && hasWaterBelow(this.x, this.y)) {
-      const g = scaledSprite(50, 50, 2.45);
+      const g = scaledSprite(footFrame.cols, footFrame.rows, 2.45);
       emitPureAscii3DSprite({
         renderer,
         toScreenX,
@@ -2823,20 +2782,22 @@ export class WorldEngine {
         worldTiltY: WORLD_TILT_Y,
         cols: g.cols,
         rows: g.rows,
-        worldSpan: 72,
+        worldSpan: footFrame.span,
         cellScreenSize: g.cellScreenSize,
         alphaMult: 0.78,
         isReflection: true,
-        mirrorClipCheck: (rx, ry) => this.worldMap.isWater(rx, ry),
+        mirrorClipCheck: (rx, ry) => this.worldMap.isRenderWater(rx, ry),
         lanternPos: lp,
         elapsed,
         buildModel: (buf) =>
           buildHeroKnight3D(buf, {
             facing: this.facing,
-            headingYaw: this.yaw,
+            headingYaw: heroMotion.visualYaw,
             isMounted: false,
             isMoving: this.isMoving,
-            gaitPhase: this.gaitPhase,
+            gaitPhase: heroMotion.visualGaitPhase,
+            moveBlend: heroMotion.visualMove,
+            turnLean: heroMotion.turnLean,
             gallopBlend: this.gallopBlend,
             slashProgress,
             swordFx: this.build.computed.swordFx,
@@ -2848,12 +2809,14 @@ export class WorldEngine {
       });
     }
 
+    // The cached symbol field handles terrain on both WebGL and Canvas2D.
+    if (!renderer.setTerrain) {
     // 3. TOPOGRAPHIC 3D RELIEF, CLIFF STRATA & LUSH CLUMPED GRASS TUFTS!
     const gStep = 5.0;
-    const gx0 = Math.floor(Math.max(-4380, minX) / gStep);
-    const gx1 = Math.ceil(Math.min(4380, maxX) / gStep);
-    const gy0 = Math.floor(Math.max(-4380, minY) / gStep);
-    const gy1 = Math.ceil(Math.min(4380, maxY) / gStep);
+    const gx0 = Math.floor(Math.max((-WORLD_SIZE * .498), minX) / gStep);
+    const gx1 = Math.ceil(Math.min(WORLD_SIZE * .498, maxX) / gStep);
+    const gy0 = Math.floor(Math.max((-WORLD_SIZE * .498), minY) / gStep);
+    const gy1 = Math.ceil(Math.min(WORLD_SIZE * .498, maxY) / gStep);
     const grassOddFade = clamp((cam.zoom - 1.02) / 0.36, 0, 1);
     const grassQuartFade = clamp((cam.zoom - 0.56) / 0.38, 0.28, 1.0);
     const grassSizeBoost = lerp(1.52, 1.0, grassOddFade * 0.72 + grassQuartFade * 0.28);
@@ -2883,7 +2846,7 @@ export class WorldEngine {
           lodFade = grassQuartFade;
         }
         const h1 = hashInt(ix, iy);
-        if (h1 > 0.84) continue;
+        if (h1 > 0.84 * quality.density) continue;
 
         const gIdx = gRowOff + ix;
         let gs = this._grassState[gIdx];
@@ -2933,19 +2896,19 @@ export class WorldEngine {
           if (h1 < 0.74) {
             computeShadowAndWarmth(wx, wy);
             const hillSh = clamp(1.0 + slope * 0.032, 0.65, 1.32);
-            const chC = h3 > 0.72 ? '#' : h3 > 0.48 ? '^' : h3 > 0.26 ? '/' : '\\';
+            const chC = h3 > 0.78 ? '#' : h3 > 0.48 ? ':' : h3 > 0.26 ? '/' : '\\';
             const cSize = chC === '#' ? 1.08 : chC === '^' ? 1.04 : 0.92;
             const rC = (0.48 + h2 * 0.20 + _outWarm * 0.34) * hillSh * _outShadow;
             const gC = (0.44 + h2 * 0.18 + _outWarm * 0.22) * hillSh * _outShadow;
             const bC = (0.40 + h3 * 0.18 - _outWarm * 0.06) * hillSh * _outShadow;
-            renderer.drawGlyph(toScreenX(wx), toScreenY(wy, wz), (5.6 + h3 * 1.4) * cSize * gScale * grassSizeBoost, chC, clamp(rC, 0, 1), clamp(gC, 0, 1), clamp(bC, 0, 1), 0.78 * lodFade, false);
+            renderer.drawGlyph(toScreenX(wx), toScreenY(wy, wz), (5.6 + h3 * 1.4) * cSize * gScale * grassSizeBoost, chC, clamp(rC, 0, 1), clamp(gC, 0, 1), clamp(bC, 0, 1), 0.48 * lodFade, false);
           }
           continue;
         }
 
         // Scenic Worn Cobblestone Flagstones following Smooth Hill Contours (NEVER over water!)
         if (gs === 2) {
-          if (h1 < 0.50 && !this.worldMap.isWater(wx, wy)) {
+          if (h1 < 0.50 && !this.worldMap.isRenderWater(wx, wy)) {
             computeShadowAndWarmth(wx, wy);
             const stCh = h3 > 0.72 ? '=' : h3 > 0.38 ? '-' : h2 > 0.5 ? ':' : '·';
             const stSize = stCh === '·' || stCh === ':' ? 0.74 : 0.96;
@@ -3119,8 +3082,9 @@ export class WorldEngine {
       }
     }
 
+    }
     // 4. Semi-3D Architectural Landmarks: Spiral Watchtower, Fortress Gate, Bridge, Bastion, Crypt & Horizon Citadels!
-    this._emitLandmarksAscii(renderer, minX, maxX, minY, maxY, toScreenX, toScreenY, gScale, elapsed, lp, propLod, lodTier);
+    this._emitLandmarksAscii(renderer, castMinX, castMaxX, castMinY, castMaxY, toScreenX, toScreenY, gScale, elapsed, lp, propLod, lodTier);
 
     // 5. Semi-3D Stratified Cliff Boulders, Autumn Crimson Canyon Walls & Twin Waterfall
     const emitBoulder3DProp = (bx, by, rx, ry, hasMoss, isAutumn, cachePrefix) => {
@@ -3151,7 +3115,7 @@ export class WorldEngine {
       });
     };
 
-    if (wfCx + 280 > minX && wfCx - 280 < maxX && wfBy + 240 > minY && wfBy - 240 < maxY) {
+    if (wfCx + 280 > castMinX && wfCx - 280 < castMaxX && wfBy + 240 > castMinY && wfBy - 240 < castMaxY) {
       for (const b of this.waterfallBoulders) {
         emitBoulder3DProp(b.x, b.y, b.rx, b.ry, b.moss, false, 'wfb');
       }
@@ -3159,12 +3123,12 @@ export class WorldEngine {
     }
 
     for (const c of this.autumnCliffs) {
-      if (c.x < minX - 110 || c.x > maxX + 110 || c.y < minY - 120 || c.y > maxY + 120) continue;
+      if (c.x < castMinX - 110 || c.x > castMaxX + 110 || c.y < castMinY - 120 || c.y > castMaxY + 120) continue;
       emitBoulder3DProp(c.x, c.y, c.rx, c.ry, false, c.autumn, 'ac');
     }
 
     for (const b of this.boulders) {
-      if (b.x > minX - 70 && b.x < maxX + 70 && b.y > minY - 70 && b.y < maxY + 70) {
+      if (b.x > castMinX - 70 && b.x < castMaxX + 70 && b.y > castMinY - 70 && b.y < castMaxY + 70) {
         emitBoulder3DProp(b.x, b.y, b.rx, b.ry, b.moss, b.autumn, 'bld');
       }
     }
@@ -3173,7 +3137,7 @@ export class WorldEngine {
     const tGrid = scaledProp(48, 52, 2.95);
     const visTrees = [];
     for (const t of this.trees) {
-      if (t.x < minX - 95 || t.x > maxX + 95 || t.y < minY - 95 || t.y > maxY + 110) continue;
+      if (t.x < castMinX - 95 || t.x > castMaxX + 95 || t.y < castMinY - 95 || t.y > castMaxY + 110) continue;
       visTrees.push(t);
     }
     visTrees.sort((a, b) => a.y - b.y);
@@ -3225,7 +3189,7 @@ export class WorldEngine {
 
     const dGrid = scaledProp(14, 18, 3.8);
     for (const d of this.destructibles) {
-      if (d.broken || d.x < minX - 70 || d.x > maxX + 70 || d.y < minY - 70 || d.y > maxY + 70) continue;
+      if (d.broken || d.x < castMinX - 70 || d.x > castMaxX + 70 || d.y < castMinY - 70 || d.y > castMaxY + 70) continue;
       emitPureAscii3DProp({
         renderer,
         toScreenX,
@@ -3271,15 +3235,15 @@ export class WorldEngine {
     for (const cf of this.campfires) {
       if (cf.x < minX - 70 || cf.x > maxX + 70 || cf.y < minY - 70 || cf.y > maxY + 70) continue;
       const cfZ = this.worldMap.getTerrainZ(cf.x, cf.y);
-      renderer.drawText(toScreenX(cf.x), toScreenY(cf.y, cfZ), 9 * gScale, '(*)', 0.95, 0.55, 0.18, 0.94, true);
+      renderer.drawText(toScreenX(cf.x), toScreenY(cf.y, cfZ), 4 * gScale, '(*)', 0.95, 0.55, 0.18, 0.94, true);
       for (let i = 0; i < 8; i++) {
         const lift = (elapsed * 26 + i * 6.5) % 26;
         const alpha = 1.0 - lift / 26;
         renderer.drawGlyph(
           toScreenX(cf.x + Math.sin(elapsed * 5.2 + i * 1.9) * 7),
           toScreenY(cf.y, cfZ + lift),
-          (6.0 + (i % 3) * 2) * gScale,
-          i % 3 === 0 ? '✦' : i % 2 === 0 ? '*' : '^',
+          (2.2 + (i % 3)) * gScale,
+          i % 3 === 0 ? '.' : i % 2 === 0 ? '*' : '^',
           1.0,
           0.78 - lift * 0.02,
           0.22,
@@ -3293,7 +3257,7 @@ export class WorldEngine {
       if (t.x < minX - 50 || t.x > maxX + 50 || t.y < minY - 50 || t.y > maxY + 50) continue;
       const tZ = this.worldMap.getTerrainZ(t.x, t.y);
       const pulse = 0.72 + Math.sin(elapsed * 3 + t.x) * 0.25;
-      renderer.drawText(toScreenX(t.x), toScreenY(t.y, tZ + 12), 9.5 * gScale, '[?]', t.read ? 0.5 : 0.45, t.read ? 0.7 : 0.95, 1.0, pulse, true);
+      renderer.drawText(toScreenX(t.x), toScreenY(t.y, tZ + 12), 4 * gScale, '[?]', t.read ? 0.5 : 0.45, t.read ? 0.7 : 0.95, 1.0, pulse, true);
     }
 
     for (const c of this.chests) {
@@ -3311,8 +3275,9 @@ export class WorldEngine {
     }
 
     // 8. 3D Dash Ghost Afterimages (smooth 360° headingYaw preserved!)
-    const ghostGrid = scaledSprite(46, 46, 2.45);
     for (const gh of this.dashGhosts) {
+      const frame = getHeroModelFrame({ isMounted: gh.mounted });
+      const ghostGrid = scaledSprite(frame.cols * .65, frame.rows * .65, 2.45);
       const alpha = (1.0 - gh.age / gh.life) * 0.48;
       emitPureAscii3DSprite({
         renderer,
@@ -3324,20 +3289,22 @@ export class WorldEngine {
         worldTiltY: WORLD_TILT_Y,
         cols: ghostGrid.cols,
         rows: ghostGrid.rows,
-        worldSpan: 92,
+        worldSpan: frame.span,
         cellScreenSize: ghostGrid.cellScreenSize,
         alphaMult: alpha,
         rimColor: [0.4, 0.92, 1.0],
         elapsed,
         glowMask: true,
-        buildModel: (buf) => buildHeroKnight3D(buf, { facing: gh.facing, headingYaw: gh.yaw, isMounted: gh.mounted, isDashing: true, showMountBody: gh.mounted, showRiderBody: true })
+        buildModel: (buf) => buildHeroKnight3D(buf, { facing: gh.facing, headingYaw: gh.yaw, isMounted: gh.mounted, isMoving: true, moveBlend: 1, gaitPhase: heroMotion.visualGaitPhase - gh.age * 8, isDashing: true, showMountBody: gh.mounted, showRiderBody: true })
       });
     }
 
     // 9. High-Detail MMORPG Adventurers (Multi-size ASCII)
-    const advGrid = scaledSprite(84, 62, 2.35);
     for (const a of this.adventurers) {
-      if (a.x < minX - 70 || a.x > maxX + 70 || a.y < minY - 70 || a.y > maxY + 70) continue;
+      if (a.hp <= 0) continue;
+      if (a.x < castMinX - 70 || a.x > castMaxX + 70 || a.y < castMinY - 70 || a.y > castMaxY + 70) continue;
+      const frame = getHeroModelFrame({ isMounted: a.mounted });
+      const advGrid = scaledSprite(frame.cols, frame.rows, 2.35);
       const aZ = this.worldMap.getWalkZ ? this.worldMap.getWalkZ(a.x, a.y) : 0;
       emitPureAscii3DSprite({
         renderer,
@@ -3349,22 +3316,28 @@ export class WorldEngine {
         worldTiltY: WORLD_TILT_Y,
         cols: advGrid.cols,
         rows: advGrid.rows,
-        worldSpan: 86,
+        worldSpan: frame.span,
         cellScreenSize: advGrid.cellScreenSize,
         alphaMult: 0.99,
-        rimColor: [0.68, 0.92, 1.0],
+        rimColor: a.hitFlash > 0 ? [1, .42, .33] : [.48, .86, 1],
         lanternPos: lp,
         elapsed,
         enableMultiSize: true,
+        cacheKey: this.worldMap.seed + '_adv_' + a.id + '_' + a.name,
         buildModel: (buf) => buildAdventurer3D(buf, a, elapsed)
       });
-      renderer.drawText(toScreenX(a.x), toScreenY(a.y, aZ + 48), 7.5 * gScale, `<${a.name} L${a.lv}>`, 0.45, 0.88, 1.0, 0.84, false);
+      worldQueue.label(toScreenX(a.x), toScreenY(a.y, aZ + frame.tagZ), 7.5 * gScale, `${a.targetId ? '⚔ ' : ''}${a.name} · ${a.lv}`, 0.45, 0.88, 1.0, 0.92, false);
+      if (a.hp < a.maxHp && a.targetId) worldQueue.label(toScreenX(a.x), toScreenY(a.y, aZ + frame.tagZ + 9), 5.6 * gScale,
+        '▰'.repeat(Math.max(0, Math.ceil(a.hp / a.maxHp * 8))) + '▱'.repeat(Math.max(0, 8 - Math.ceil(a.hp / a.maxHp * 8))), .4, .9, .64, .9, false);
     }
 
     // 9B. Live Cross-Platform Multiplayer Room Peers!
     if (this.remotePlayers && this.remotePlayers.length > 0) {
       for (const rp of this.remotePlayers) {
-        if (rp.x < minX - 90 || rp.x > maxX + 90 || rp.y < minY - 90 || rp.y > maxY + 90) continue;
+        if (rp.scene !== (this.sceneId || 'surface')) continue;
+        if (rp.x < castMinX - 90 || rp.x > castMaxX + 90 || rp.y < castMinY - 90 || rp.y > castMaxY + 90) continue;
+        const frame = getHeroModelFrame({ isMounted: rp.mounted });
+        const advGrid = scaledSprite(frame.cols, frame.rows, 2.35);
         const rZ = rp.z !== undefined ? rp.z : (this.worldMap.getWalkZ ? this.worldMap.getWalkZ(rp.x, rp.y) : 0);
         emitPureAscii3DSprite({
           renderer,
@@ -3376,7 +3349,7 @@ export class WorldEngine {
           worldTiltY: WORLD_TILT_Y,
           cols: advGrid.cols,
           rows: advGrid.rows,
-          worldSpan: 86,
+          worldSpan: frame.span,
           cellScreenSize: advGrid.cellScreenSize,
           alphaMult: 0.99,
           rimColor: [0.45, 1.0, 0.82],
@@ -3386,10 +3359,12 @@ export class WorldEngine {
           buildModel: (buf) =>
             buildHeroKnight3D(buf, {
               facing: rp.facing || 'right',
-              headingYaw: rp.yaw || 0,
+              headingYaw: rp.visualYaw ?? rp.yaw ?? 0,
               isMounted: !!rp.mounted,
               isMoving: !!rp.moving,
-              gaitPhase: elapsed * 8,
+              gaitPhase: rp.visualGaitPhase,
+              moveBlend: rp.visualMove,
+              turnLean: rp.turnLean,
               gallopBlend: 0.5,
               slashProgress: rp.slash || 0,
               swordFx: rp.swordFx || 'steel',
@@ -3399,9 +3374,9 @@ export class WorldEngine {
               showRiderBody: true
             })
         });
-        renderer.drawText(
+        worldQueue.label(
           toScreenX(rp.x),
-          toScreenY(rp.y, rZ + 52),
+          toScreenY(rp.y, rZ + frame.tagZ),
           8.2 * gScale,
           `[${rp.name || 'Ally'} Lv.${rp.lv || 1}]`,
           0.42,
@@ -3416,7 +3391,7 @@ export class WorldEngine {
     // 10. Ultra-Detailed High-Res Monsters (8 Distinct Types + Elites) & ALL 8 Formidable Bosses!
     const mobGrid = scaledSprite(72, 54, 2.32);
     for (const e of this.enemies) {
-      if (!e.alive || e.x < minX - 130 || e.x > maxX + 130 || e.y < minY - 130 || e.y > maxY + 130) continue;
+      if (!e.alive || e.x < castMinX - 130 || e.x > castMaxX + 130 || e.y < castMinY - 130 || e.y > castMaxY + 130) continue;
       const ez = this.worldMap.getWalkZ ? this.worldMap.getWalkZ(e.x, e.y) : 0;
 
       if (e.windup > 0) {
@@ -3427,7 +3402,7 @@ export class WorldEngine {
           const ang = (k / ringGlyphs) * Math.PI * 2 + elapsed * (e.specialWindup ? 4.2 : 3.0);
           renderer.drawGlyph(
             toScreenX(e.x + Math.cos(ang) * wr),
-            toScreenY(e.y + Math.sin(ang) * wr * 0.78, ez),
+            toScreenY(e.y + Math.sin(ang) * wr, ez),
             (e.specialWindup ? 10.0 : 8.5) * gScale,
             wChar,
             1.0,
@@ -3474,21 +3449,23 @@ export class WorldEngine {
           worldY: e.y,
           worldZ: ez,
           worldTiltY: WORLD_TILT_Y,
-          cols: mobGrid.cols,
-          rows: mobGrid.rows,
-          worldSpan: e.isElite ? 52 : 44,
+          cols: Math.round(Math.max(72, getEntityModelFrame(e).cols) * (mobGrid.cols / 72)),
+          rows: Math.round(getEntityModelFrame(e).rows * (mobGrid.rows / 54)),
+          worldSpan: getEntityModelFrame(e).span,
           cellScreenSize: mobGrid.cellScreenSize * (e.isElite ? 1.16 : 1.0),
           alphaMult: 0.99,
           rimColor: mobRim,
           lanternPos: lp,
           elapsed,
           enableMultiSize: true,
+          cacheKey: this.worldMap.seed + '_mob_' + e.id,
           buildModel: (buf) => buildBaseMob3D(buf, e, elapsed)
         });
       } else {
-        const bGrid = e.kind === 'dragon' || e.kind === 'behemoth_boss' ? 82 : e.kind === 'hydra_boss' || isSpider || e.kind === 'reaper_boss' ? 76 : isGolem ? 72 : 68;
-        const bRows = Math.round(bGrid * 0.74);
-        const spanW = e.kind === 'dragon' ? 154 : e.kind === 'hydra_boss' ? 132 : e.kind === 'behemoth_boss' ? 118 : e.kind === 'reaper_boss' ? 116 : isGolem ? 92 : isSpider ? 104 : 78;
+        const frame = getEntityModelFrame(e);
+        const bGrid = frame.cols;
+        const bRows = frame.rows;
+        const spanW = frame.span;
         const bCell = (spanW / bRows) * 1.18;
         const bg = scaledSprite(bGrid, bRows, bCell);
         emitPureAscii3DSprite({
@@ -3508,26 +3485,27 @@ export class WorldEngine {
           lanternPos: lp,
           elapsed,
           enableMultiSize: true,
+          cacheKey: this.worldMap.seed + '_boss_' + e.id,
           buildModel: (buf) => buildBoss3D(buf, e, elapsed)
         });
       }
 
-      const tagZ = ez + (isDragon || e.kind === 'behemoth_boss' ? 68 : isGolem ? 64 : isBoss ? 56 : 36);
-      const enrTag = e.enraged ? ' [ENRAGE]' : '';
+      const tagZ = ez + getEntityModelFrame(e).tagZ;
+      const enrTag = e.bossPhase > 1 ? ` [${e.bossPhase === 3 ? 'III' : 'II'}]` : '';
       if (e.id === this.targetEnemyId) {
-        renderer.drawText(toScreenX(e.x), toScreenY(e.y, tagZ), 8.2 * gScale, `${e.name} • Lv ${e.lv}${enrTag}`, 1.0, 0.42, 0.36, 0.96, true);
+        worldQueue.label(toScreenX(e.x), toScreenY(e.y, tagZ), 8.2 * gScale, `${e.name} • Lv ${e.lv}${enrTag}`, 1.0, 0.42, 0.36, 0.96, true);
       } else if (isBoss) {
-        renderer.drawText(toScreenX(e.x), toScreenY(e.y, tagZ - 2), 8.0 * gScale, `${e.name} • Lv ${e.lv}${enrTag}`, 1.0, e.enraged ? 0.32 : 0.76, e.enraged ? 0.25 : 0.32, 0.92, false);
+        worldQueue.label(toScreenX(e.x), toScreenY(e.y, tagZ - 2), 8.0 * gScale, `${e.name} • Lv ${e.lv}${enrTag}`, 1.0, e.enraged ? 0.32 : 0.76, e.enraged ? 0.25 : 0.32, 0.92, false);
       } else if (e.isElite && Math.hypot(e.x - this.x, e.y - this.y) < 300) {
-        renderer.drawText(toScreenX(e.x), toScreenY(e.y, tagZ), 7.4 * gScale, `${e.name} • Lv ${e.lv}`, 1.0, 0.86, 0.32, 0.86, false);
+        worldQueue.label(toScreenX(e.x), toScreenY(e.y, tagZ), 7.4 * gScale, `${e.name} • Lv ${e.lv}`, 1.0, 0.86, 0.32, 0.86, false);
       }
     }
 
-    // 11. Ultra-Detailed Semi-3D Hero Armor Knight & White Warhorse (Monospace-packed + Glossy Silver Rim!)
+    // 11. Articulated knight and stallion use the same complete frames as their reflections.
     const activeMat = this.build.computed.armorMaterial;
     const heroZ = this.z || 0;
     const horseZ = this.isMounted ? heroZ : (this.worldMap.getWalkZ ? this.worldMap.getWalkZ(this.horseX, this.horseY) : heroZ);
-    const mountGrid = scaledSprite(96, 72, 2.55);
+    const mountGrid = scaledSprite(horseFrame.cols, horseFrame.rows, 2.55);
     emitPureAscii3DSprite({
       renderer,
       toScreenX,
@@ -3536,9 +3514,10 @@ export class WorldEngine {
       worldY: this.horseY,
       worldZ: horseZ,
       worldTiltY: WORLD_TILT_Y,
+      cacheKey: 'local_mount',
       cols: mountGrid.cols,
       rows: mountGrid.rows,
-      worldSpan: 86,
+      worldSpan: horseFrame.span,
       cellScreenSize: mountGrid.cellScreenSize,
       alphaMult: 0.99,
       rimColor: this.playerBleedTimer > 0 ? [1.0, 0.25, 0.28] : this.guardShield > 0 ? [0.45, 0.88, 1.0] : activeMat?.halo ? [1.0, 0.68, 0.28] : [1.0, 0.84, 0.48],
@@ -3548,11 +3527,13 @@ export class WorldEngine {
       buildModel: (buf) =>
         buildHeroKnight3D(buf, {
           facing: this.horseFacing,
-          headingYaw: this.horseYaw,
+          headingYaw: horseMotion.visualYaw,
           isMounted: this.isMounted,
-          isMoving: (this.isMounted && this.isMoving) || this.callingHorse,
-          gaitPhase: this.gaitPhase,
-          gallopBlend: this.gallopBlend,
+          isMoving: horseMoving,
+          gaitPhase: horseMotion.visualGaitPhase,
+          moveBlend: horseMotion.visualMove,
+          turnLean: horseMotion.turnLean,
+          gallopBlend: horseGallop,
           slashProgress: this.isMounted ? slashProgress : 0,
           isDashing: this.isMounted && this.dashTimer > 0,
           swordFx: this.build.computed.swordFx,
@@ -3564,7 +3545,7 @@ export class WorldEngine {
     });
 
     if (!this.isMounted) {
-      const footGrid = scaledSprite(76, 58, 2.45);
+      const footGrid = scaledSprite(footFrame.cols, footFrame.rows, 2.45);
       emitPureAscii3DSprite({
         renderer,
         toScreenX,
@@ -3573,9 +3554,10 @@ export class WorldEngine {
         worldY: this.y,
         worldZ: heroZ,
         worldTiltY: WORLD_TILT_Y,
+        cacheKey: 'local_rider',
         cols: footGrid.cols,
         rows: footGrid.rows,
-        worldSpan: 60,
+        worldSpan: footFrame.span,
         cellScreenSize: footGrid.cellScreenSize,
         alphaMult: 0.99,
         rimColor: this.playerBleedTimer > 0 ? [1.0, 0.25, 0.28] : this.guardShield > 0 ? [0.45, 0.88, 1.0] : activeMat?.halo ? [1.0, 0.68, 0.28] : [1.0, 0.84, 0.48],
@@ -3585,10 +3567,12 @@ export class WorldEngine {
         buildModel: (buf) =>
           buildHeroKnight3D(buf, {
             facing: this.facing,
-            headingYaw: this.yaw,
+            headingYaw: heroMotion.visualYaw,
             isMounted: false,
             isMoving: this.isMoving,
-            gaitPhase: this.gaitPhase,
+            gaitPhase: heroMotion.visualGaitPhase,
+            moveBlend: heroMotion.visualMove,
+            turnLean: heroMotion.turnLean,
             gallopBlend: this.gallopBlend,
             slashProgress,
             isDashing: this.dashTimer > 0,
@@ -3599,8 +3583,10 @@ export class WorldEngine {
             showRiderBody: true
           })
       });
-      renderer.drawText(toScreenX(this.horseX), toScreenY(this.horseY, horseZ + 52 + Math.sin(elapsed * 3) * 2), 9 * gScale, '[H]', 0.45, 0.96, 1.0, 0.95, true);
+      worldQueue.label(toScreenX(this.horseX), toScreenY(this.horseY, horseZ + horseFrame.tagZ + Math.sin(elapsed * 3) * 2), 9 * gScale, '[H]', 0.45, 0.96, 1.0, 0.95, true);
     }
+
+    worldQueue.flush(renderer);
 
     if (this.guardShield > 0) {
       for (let i = 0; i < 6; i++) {
@@ -3609,7 +3595,7 @@ export class WorldEngine {
       }
     }
 
-    renderer.drawGlyph(toScreenX(lp.x), toScreenY(lp.y, (this.z || 0) + (this.isMounted ? 28 : 16)), 10 * gScale, '✦', 1.0, 0.85, 0.35, 0.88, true);
+    renderer.drawGlyph(toScreenX(lp.x), toScreenY(lp.y, (this.z || 0) + (this.isMounted ? 28 : 16)), 3.3 * gScale, '+', 1.0, 0.79, 0.35, 0.88, true);
 
     // 12. Sword Slash Arcs, Falling Autumn Petals, Waterfall Mist, Sparkles, Water Wakes & Combat Text
     for (const arc of this.swordArcs) {
@@ -3694,40 +3680,10 @@ export class WorldEngine {
       }
     }
 
-    for (const fx of this.bossEffects) {
-      const p = fx.age / fx.life;
-      if (fx.kind === 'ring') {
-        const curR = 14 + p * (fx.maxRadius - 14);
-        const pts = 24;
-        for (let i = 0; i < pts; i++) {
-          const a = (i / pts) * Math.PI * 2 + elapsed * 2;
-          renderer.drawGlyph(
-            toScreenX(fx.x + Math.cos(a) * curR),
-            toScreenY(fx.y + Math.sin(a) * curR * 0.72),
-            (11.5 - p * 3.5) * gScale,
-            i % 2 === 0 ? fx.ch : '*',
-            fx.r,
-            fx.g,
-            fx.b,
-            (1 - p) * 0.92,
-            true
-          );
-        }
-      } else if (fx.kind === 'bolt') {
-        renderer.drawGlyph(toScreenX(fx.x), toScreenY(fx.y), 13 * gScale, fx.ch, fx.r, fx.g, fx.b, (1 - p * 0.4) * 0.96, true);
-        renderer.drawGlyph(
-          toScreenX(fx.x - fx.vx * 0.03),
-          toScreenY(fx.y - fx.vy * 0.03),
-          9.5 * gScale,
-          '+',
-          fx.r,
-          fx.g,
-          fx.b,
-          (1 - p) * 0.65,
-          true
-        );
-      }
-    }
+    for (const fx of this.bossEffects) drawBossEffect(renderer, fx, {
+      toScreenX, toScreenY, gScale, elapsed,
+      groundZ: (x, y) => this.worldMap.getWalkZ?.(x, y) || 0
+    });
 
     for (const cp of this.combatParticles) {
       if (!cp.active) continue;
@@ -3752,7 +3708,7 @@ export class WorldEngine {
           renderer.drawText(
             sx,
             sy,
-            (isAsh ? 9.5 : 8.5) * gScale * 0.72,
+            (isAsh ? 3.5 : 3) * gScale,
             glyph,
             isAsh ? 1.0 : 0.72,
             isAsh ? 0.45 : 0.88,
@@ -3762,11 +3718,11 @@ export class WorldEngine {
           );
         } else {
           const lScale = rd.layer === 2 ? 1.28 : rd.layer === 1 ? 1.0 : 0.76;
-          const chR = isAsh ? (rd.layer === 2 ? '✦' : '*') : rd.layer === 2 ? '╱' : '/';
+          const chR = isAsh ? (rd.layer === 2 ? '*' : '.') : '/';
           renderer.drawGlyph(
             sx,
             sy,
-            (isAsh ? 8.2 : 11.2) * lScale * zMul,
+            (isAsh ? 3.2 : 5.2) * lScale * zMul,
             chR,
             isAsh ? 1.0 : 0.72 + this.lightningFlash * 0.28,
             isAsh ? 0.38 + rd.layer * 0.14 : 0.86 + this.lightningFlash * 0.14,
@@ -3831,7 +3787,7 @@ export class WorldEngine {
         const rippleX = Math.sin(wy * 0.24 + elapsed * 2.3) * 1.8;
         for (let cx = -110; cx <= 110; cx += pStep) {
           const wx = px + cx;
-          if (!this.worldMap.isWater(wx, wy)) continue;
+          if (!this.worldMap.isRenderWater(wx, wy)) continue;
           const n =
             Math.sin((wx + elapsed * 6.5) * 0.025 + Math.cos(wy * 0.03)) * 0.52 +
             Math.cos((wx - elapsed * 4.5) * 0.048 - wy * 0.026) * 0.48;
@@ -3860,7 +3816,7 @@ export class WorldEngine {
         const a = (i / pts) * Math.PI * 2 + elapsed * (ring % 2 === 0 ? 0.04 : -0.03);
         const hx = mx + Math.cos(a) * rHalo + Math.sin(my + Math.sin(a) * rHalo * 0.25 + elapsed * 2.5) * 1.8;
         const hy = my + Math.sin(a) * rHalo;
-        if (!this.worldMap.isWater(hx, hy)) continue;
+        if (!this.worldMap.isRenderWater(hx, hy)) continue;
         const ch = ring === 0 ? '+' : ring === 1 ? '*' : '.';
         renderer.drawGlyph(
           toScreenX(hx),
@@ -3883,7 +3839,7 @@ export class WorldEngine {
       const scanWave = Math.sin(wy * 0.21 + elapsed * 2.15) * 2.4;
       for (let cx = -235; cx <= 215; cx += cloudStep) {
         const wx = mx + cx;
-        if (!this.worldMap.isWater(wx, wy)) continue;
+        if (!this.worldMap.isRenderWater(wx, wy)) continue;
 
         const wDx = wx + elapsed * 7.2;
         const oct1 = Math.sin(wDx * 0.019 + Math.cos(wy * 0.027)) * 0.5;
@@ -3932,7 +3888,7 @@ export class WorldEngine {
         const d = Math.hypot(dx, dy);
         if (d > radius) continue;
         const wx = mx + dx;
-        if (!this.worldMap.isWater(wx, wy)) continue;
+        if (!this.worldMap.isRenderWater(wx, wy)) continue;
 
         const nx = dx / radius;
         const ny = dy / radius;
@@ -3978,7 +3934,7 @@ export class WorldEngine {
       const rowSway = Math.sin(wy * 0.34 + elapsed * 3.6) * (3.5 + (1 - falloff) * 4);
       for (let sx = -bandWidth; sx <= bandWidth; sx += shStepX) {
         const wx = mx + sx + rowSway;
-        if (!this.worldMap.isWater(wx, wy)) continue;
+        if (!this.worldMap.isRenderWater(wx, wy)) continue;
         const h = hashInt(Math.round(sx / 6), Math.round(yOff / 5));
         if (h < 0.28) continue;
         const core = 1 - Math.abs(sx) / Math.max(1, bandWidth);
@@ -4000,30 +3956,41 @@ export class WorldEngine {
   }
 
   _emitWaterfallAscii(renderer, cx, topY, botY, width, elapsed, lp, toScreenX, toScreenY, gScale) {
-    const cols = 7;
-    const span = botY - topY;
-    for (let c = 0; c < cols; c++) {
-      const frac = c / (cols - 1);
-      const bx = cx + (frac - 0.5) * width * 0.88;
-      for (let ry = 0; ry < span; ry += 10.5) {
-        const animY = topY + ((ry + elapsed * 155 + c * 21) % span);
-        const h = hashInt(c * 41, Math.floor((ry + elapsed * 8) % 97));
-        if (h > 0.8) continue;
-        const spreadX = bx + ((animY - topY) / span) * (frac - 0.5) * width * 0.32;
-        const ch = h < 0.28 ? '|' : h < 0.55 ? '0' : 'o';
-        const warm = clamp(1 - Math.hypot(spreadX - lp.x, animY - lp.y) / 145, 0, 1);
-        renderer.drawGlyph(
-          toScreenX(spreadX),
-          toScreenY(animY),
-          (8.0 + h * 4.2) * gScale,
-          ch,
-          0.84 + warm * 0.16,
-          0.93 - warm * 0.08,
-          1.0 - warm * 0.42,
-          0.76,
-          true
-        );
+    const span = Math.abs(botY - topY), top = Math.min(topY, botY), bottom = Math.max(topY, botY);
+    // Fine, continuous strands. Variation follows the falling water rather
+    // than changing the entire symbol grid independently each frame.
+    renderer.mist = [toScreenX(cx), toScreenY(bottom + 18), width * 1.5 * gScale, 42 * gScale];
+    for (let c = 0; c < 60; c++) {
+      const across = c / 59 - .5, h = hashInt(c, 909);
+      const edge = Math.pow(Math.max(0, 1 - Math.abs(across) * 2), .35);
+      for (let row = 0; row < span / 2.8; row++) {
+        const y = top + ((row * 2.8 + elapsed * (130 + h * 35) + h * span) % span);
+        const t = (y - top) / span;
+        const texture = hashInt(c * 37, row);
+        const x = cx + across * width * (.68 + t * .38) + Math.sin(t * 8 + elapsed * 2 + c) * 1.2;
+        const luminance = .56 + texture * .36 + edge * .08;
+        renderer.drawGlyph(toScreenX(x), toScreenY(y), (3.8 + texture * .9) * gScale,
+          texture > .84 ? ':' : texture > .52 ? '|' : texture > .22 ? '/' : '.',
+          luminance * .78, luminance * .89, luminance, (.62 + texture * .32) * edge, false);
       }
+    }
+    // Spray fans out at the foot of the cascade, with broken foam rings.
+    for (let i = 0; i < 380; i++) {
+      const h = hashInt(i, 832), h2 = hashInt(i, 327);
+      const phase = (elapsed * (.5 + h * .35) + h2) % 1;
+      const angle = h * Math.PI * 2;
+      const radius = 12 + phase * (55 + h2 * 55);
+      const x = cx + Math.cos(angle) * radius;
+      const y = bottom + 12 + Math.sin(angle) * radius * .45;
+      const z = Math.sin(phase * Math.PI) * (5 + h2 * 18);
+      renderer.drawGlyph(toScreenX(x), toScreenY(y, z), (2.1 + h2 * 1.5) * gScale,
+        h > .7 ? ':' : '.', .68, .79, .87, Math.sin(phase * Math.PI) * .72, h > .88);
+    }
+    for (let i = 0; i < 120; i++) {
+      const h = hashInt(i, 982), h2 = hashInt(i, 121);
+      const angle = h * Math.PI * 2, radius = 28 + h2 * 95;
+      renderer.drawGlyph(toScreenX(cx + Math.cos(angle) * radius), toScreenY(bottom + Math.sin(angle) * radius * .42 + 20),
+        (12 + h2 * 15) * gScale, '~', .38, .48, .54, .065 + Math.sin(elapsed + i) * .025, true);
     }
   }
 
@@ -4268,8 +4235,8 @@ export class WorldEngine {
     for (let bi = 0; bi < bridges.length; bi++) {
       const br = bridges[bi];
       if (br.x > minX - 100 && br.x < maxX + 100 && br.y > minY - 80 && br.y < maxY + 80) {
-        const brCols = Math.max(16, Math.round(34 * propLod));
-        const brRows = Math.max(10, Math.round(22 * propLod));
+        const brCols = Math.max(22, Math.round(54 * propLod));
+        const brRows = Math.max(14, Math.round(28 * propLod));
         emitPureAscii3DProp({
           renderer,
           toScreenX,
@@ -4280,9 +4247,9 @@ export class WorldEngine {
           worldTiltY: WORLD_TILT_Y,
           cols: brCols,
           rows: brRows,
-          worldSpanX: 104,
-          worldSpanY: 64,
-          cellScreenSize: 4.2 * (34 / brCols) * gScale,
+          worldSpanX: 204,
+          worldSpanY: 90,
+          cellScreenSize: 4.2 * (54 / brCols) * gScale,
           lanternPos: lp,
           elapsed,
           cacheKey: `bridge_${bi}_${lodTier}`,
@@ -4321,6 +4288,13 @@ export class WorldEngine {
     // 6. Northern Crown Obsidian Sanctum Pillars (clean grounded stone arena)
     const ct = this.worldMap.citadelPos;
     if (ct.x > minX - 380 && ct.x < maxX + 380 && ct.y > minY - 460 && ct.y < maxY + 340) {
+      const castleY = ct.y - 125;
+      emitPureAscii3DProp({ renderer, toScreenX, toScreenY, worldX: ct.x, worldY: castleY,
+        worldZ: this.worldMap.getTerrainZ(ct.x, castleY), worldTiltY: WORLD_TILT_Y,
+        cols: Math.max(36, Math.round(76 * propLod)), rows: Math.max(40, Math.round(86 * propLod)),
+        worldSpanX: 240, worldSpanY: 260, cellScreenSize: 4.2 * gScale,
+        lanternPos: lp, elapsed, cacheKey: `citadel_${lodTier}`,
+        buildProp: (buf) => buildCitadelHorizon3D(buf) });
       for (let i = 0; i < 6; i++) {
         const a = (i / 6) * Math.PI * 2;
         const px = ct.x + Math.cos(a) * 145;
@@ -4391,6 +4365,16 @@ export class WorldEngine {
         elapsed,
         buildProp: (buf) => buildHorizonVistaTower3D(buf, 'elderwood', elapsed)
       });
+    }
+
+    if (!this.worldMap.isDungeon) for (const [i, camp] of (this.worldMap.settlements || []).entries()) {
+      if (camp.id === 'sanctuary' || camp.x < minX - 110 || camp.x > maxX + 110 || camp.y < minY - 130 || camp.y > maxY + 160) continue;
+      const x = camp.x - 42, y = camp.y - 60;
+      emitPureAscii3DProp({ renderer, toScreenX, toScreenY, worldX: x, worldY: y,
+        worldZ: this.worldMap.getTerrainZ(x, y), worldTiltY: WORLD_TILT_Y,
+        cols: Math.round(62 * propLod), rows: Math.round(62 * propLod), worldSpanX: 124, worldSpanY: 118,
+        cellScreenSize: 3.5 * gScale, lanternPos: lp, elapsed,
+        cacheKey: `expedition_${camp.id}_${lodTier}`, buildProp: buf => buildExpeditionCamp3D(buf, i) });
     }
   }
 }

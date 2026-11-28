@@ -1,3 +1,13 @@
+import { CoopSession } from './net/CoopSession.js';
+import './style.css';
+import { QUALITY, PerformanceMonitor } from './engine/Performance.js';
+import { GameInputState, gameplayInputPolicy, isTextEntry, isGameKeyboardEvent } from './engine/InputState.js';
+import { AudioScene } from './engine/AudioScene.js';
+import { readSave, writeSave, restoreGame } from './rpg/SaveGame.js';
+import { Campaign, QUESTS } from './rpg/Campaign.js';
+import { renderContractBoard, contractTitle } from './ui/ContractBoard.js';
+import { ArchiveDungeon } from './world/ArchiveDungeon.js';
+import { WorldAtlas } from './ui/WorldAtlas.js';
 import { PureAsciiEngine } from './engine/PureAsciiEngine.js';
 import { WORLD_TILT_Y, LIFT_Z } from './engine/Ascii3DRasterizer.js';
 import { ARCHETYPES, PASSIVE_TREE, CRAFT_MATERIALS, RUNE_PALETTE, formatItemMods } from './rpg/ArpgSystem.js';
@@ -12,6 +22,10 @@ function clamp(v, min, max) {
 
 function lerp(a, b, t) {
   return a + (b - a) * t;
+}
+
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch]);
 }
 
 function makeBar(val, max, w = 10) {
@@ -74,8 +88,8 @@ const ascii = new PureAsciiEngine(canvas);
 const cam = {
   x: 0,
   y: -50,
-  zoom: 1.38,
-  targetZoom: 1.38,
+  zoom: 2.7,
+  targetZoom: 2.7,
   glyphScale: 1.0,
   vw: window.innerWidth,
   vh: window.innerHeight
@@ -109,8 +123,8 @@ const mpCopyBtn = document.getElementById('mp-copy-btn');
 
 const I18N = {
   ru: {
-    menuTitle: '╔══ ASHEN SCRIPT: ЧИСТЫЙ ASCII ARPG ══╗',
-    menuSub: 'Архипелаг Расколотого Полумесяца • Живой 3D ASCII',
+    menuTitle: 'ASHEN SCRIPT · ЖИВОЙ МИР СИМВОЛОВ',
+    menuSub: 'Расколотый полумесяц • Unicode ARPG • Живые патрули',
     lang: 'Язык / Language:',
     arch: 'Класс героя:',
     detail: 'Детализация ASCII:',
@@ -128,7 +142,7 @@ const I18N = {
     rand: 'Случайный',
     enter: '[ ВОЙТИ В МИР ]',
     resume: '[ ПРОДОЛЖИТЬ ИГРУ ]',
-    hint: 'WASD: Движение • Shift: Галоп • ЛКМ/1-4: Удары • Space: Рывок • F: Конь • E: Действие • Колесо: Зум',
+    hint: 'WASD: Движение • Shift: Галоп • ЛКМ/1-4: Удары • Space: Рывок • F: Конь • G: Подзыв/отмена • E: Действие • Колесо: Зум',
     classes: { knight: 'Рыцарь', berserker: 'Берсерк', bulwark: 'Оплот', assassin: 'Ассасин' },
     details: { '3.5': 'Высокая', '4.0': 'Средняя', '4.7': 'Крупная' },
     weathers: { clear: 'Ясная ночь', storm: 'Гроза', ashstorm: 'Пепельная буря' },
@@ -155,8 +169,8 @@ const I18N = {
     sTree: '0 Древо'
   },
   en: {
-    menuTitle: '╔══ ASHEN SCRIPT: PURE ASCII ARPG ══╗',
-    menuSub: 'Shattered Crescent Archipelago • Real-Time 3D ASCII',
+    menuTitle: 'ASHEN SCRIPT · A LIVING GLYPH WORLD',
+    menuSub: 'Shattered Crescent • Unicode ARPG • Living patrols',
     lang: 'Language / Язык:',
     arch: 'Archetype:',
     detail: 'ASCII Detail:',
@@ -174,7 +188,7 @@ const I18N = {
     rand: 'Random',
     enter: '[ ENTER REALM ]',
     resume: '[ RESUME REALM ]',
-    hint: 'WASD: Move • Shift: Sprint • LMB/1-4: Skills • Space: Dash • F: Mount • E: Interact • Wheel: Zoom',
+    hint: 'WASD: Move • Shift: Sprint • LMB/1-4: Skills • Space: Dash • F: Mount • G: Call/cancel • E: Interact • Wheel: Zoom',
     classes: { knight: 'Knight', berserker: 'Berserker', bulwark: 'Bulwark', assassin: 'Assassin' },
     details: { '3.5': 'High', '4.0': 'Balanced', '4.7': 'Bold' },
     weathers: { clear: 'Clear Night', storm: 'Storm', ashstorm: 'Ash Tempest' },
@@ -208,7 +222,7 @@ try {
 } catch {}
 
 let currentLang = savedPrefs.lang === 'en' ? 'en' : 'ru';
-let selectedArch = savedPrefs.arch || 'knight';
+let selectedArch = ARCHETYPES[savedPrefs.arch] ? savedPrefs.arch : 'knight';
 let selectedWeather = savedPrefs.weather === 'storm' || savedPrefs.weather === 'ashstorm' ? savedPrefs.weather : 'clear';
 let touchMode = savedPrefs.touchMode || 'auto';
 let touchMoveX = 0;
@@ -233,14 +247,49 @@ let craftYaw = 0.25;
 let craftZoom = 1.15;
 let craftDragging = false;
 let craftLastX = 0;
+let craftPointerId = null;
+let inputSuspended = false;
+let gameplayWasBlocked = true;
 
-const keys = new Set();
+const inputState = new GameInputState();
 const logs = [];
+let savedGame = readSave();
+let campaign = new Campaign(savedGame?.campaign);
+const dungeon = new ArchiveDungeon();
+const atlas = new WorldAtlas(hudOverlay, () => ({ engine, ru: currentLang === 'ru' }));
+const sound = new AudioScene();
+
+function resetGameplayInput() {
+  inputState.clear();
+  touchJoyId = null;
+  touchMoveX = touchMoveY = 0;
+  touchSprint = false;
+  if (touchJoyKnob) touchJoyKnob.style.transform = 'translate(0px, 0px)';
+  pinchDist0 = 0;
+  const pointerId = craftPointerId;
+  craftDragging = false;
+  craftPointerId = null;
+  if (pointerId !== null && craftPreviewCanvas.hasPointerCapture?.(pointerId)) craftPreviewCanvas.releasePointerCapture(pointerId);
+  // Paused inertia or a half-finished dash must not move the hero after a panel closes.
+  if (engine) {
+    engine.currentSpeed = engine.vx = engine.vy = engine.dashTimer = 0;
+    engine.isMoving = engine.isGalloping = false;
+  }
+}
+sound.setEnabled(savedPrefs.sound !== false);
+const perf = new PerformanceMonitor();
+let qualityMode = ['auto', 'low', 'balanced', 'high'].includes(savedPrefs.quality) ? savedPrefs.quality : 'auto';
+let lastHudFrame = 0, lastMapFrame = 0, lastMenuFrame = 0, lastSaveTime = 0;
+let lastCpuMs = 0;
+let savingEnabled = false;
+
 
 function pushLog(msg) {
   logs.push(msg);
   if (logs.length > 4) logs.shift();
-  logLinesEl.innerHTML = logs.map((m) => `<div class="log-entry">&gt; ${m}</div>`).join('');
+  logLinesEl.replaceChildren(...logs.map(message => {
+    const line = document.createElement('div'); line.className = 'log-entry'; line.textContent = '> ' + message; return line;
+  }));
 }
 
 function showToast(msg, dur = 3.0) {
@@ -265,7 +314,7 @@ function savePrefs() {
         detail: baseSize,
         weather: selectedWeather,
         autoZoom,
-        touchMode
+        touchMode, quality: qualityMode, sound: sound.enabled
       })
     );
   } catch {}
@@ -341,11 +390,9 @@ function applyLocalization() {
 }
 
 function openStartMenu() {
+  if (savingEnabled) saveProgress();
   menuOpen = true;
-  keys.clear();
-  touchMoveX = 0;
-  touchMoveY = 0;
-  touchSprint = false;
+  resetGameplayInput();
   startMenuOverlay.style.display = 'flex';
   hudOverlay.style.display = 'none';
   updateMobileControlsVisibility();
@@ -353,6 +400,8 @@ function openStartMenu() {
 }
 
 function enterRealmFromMenu() {
+  resetGameplayInput();
+  sound.unlock().catch(() => {});
   menuOpen = false;
   startMenuOverlay.style.display = 'none';
   hudOverlay.style.display = hudVisible ? 'block' : 'none';
@@ -367,7 +416,9 @@ function enterRealmFromMenu() {
       engine.setWeatherMode(selectedWeather);
     }
     hasEnteredOnce = true;
+    savingEnabled = true;
     applyLocalization();
+    updateExtraUI();
     savePrefs();
   } catch (err) {
     console.error('enterRealmFromMenu error:', err);
@@ -375,24 +426,29 @@ function enterRealmFromMenu() {
 }
 
 function generateRealm(seed = Math.floor(Math.random() * 900000) + 100000, arch = selectedArch) {
+  resetGameplayInput();
+  if (dungeon.active) { dungeon.active = false; dungeon.surface = null; }
+  campaign = new Campaign();
   dialogueOpen = false;
   dialogueBoxEl.style.display = 'none';
   worldMap = new WorldSketchMap(seed);
   worldMap.renderMinimap(minimapBgCanvas.getContext('2d'), minimapBgCanvas.width, minimapBgCanvas.height);
   engine = new WorldEngine(worldMap, arch || (engine ? engine.build.archetypeId : 'knight'));
   engine.setWeatherMode(selectedWeather);
+  engine.quality = qualityMode === 'auto' ? perf.level : qualityMode;
   if (menuSeedInput) menuSeedInput.value = String(seed);
   cam.x = engine.x;
   cam.y = engine.y - 34 - ((engine.z || 0) * LIFT_Z) / WORLD_TILT_Y;
-  cam.zoom = 1.38;
-  cam.targetZoom = 1.38;
+  cam.zoom = 2.7;
+  cam.targetZoom = 2.7;
 
   pushLog(currentLang === 'ru' ? `Вход в мир #${seed}` : `Entered Ash-Script Realm #${seed}`);
-  showToast(currentLang === 'ru' ? `МИР #${seed} — ЧИСТЫЙ ASCII ARPG` : `REALM #${seed} — PURE ASCII MMORPG + ARPG`);
+  showToast(currentLang === 'ru' ? `МИР #${seed} · РАСКОЛОТЫЙ ПОЛУМЕСЯЦ` : `REALM #${seed} · THE SHATTERED CRESCENT`);
   refreshPanels();
 }
 
 function openDialogue(title, pages) {
+  resetGameplayInput();
   dialogueHeaderEl.textContent = title;
   dialoguePages = pages;
   dialogueIdx = 0;
@@ -414,7 +470,17 @@ function handleInteract() {
   }
 
   const near = engine.getNearbyInteractable();
+  const portal = dungeon.nearby(engine, currentLang === 'ru');
+  if (portal && !['loot', 'grave'].includes(near?.type)) {
+    if (multiplayer.roomCode && !multiplayer.isHost) { showToast(currentLang === 'ru' ? 'Разлом открывает хозяин комнаты' : 'The host opens the rift'); return; }
+    if (dungeon.active) { switchWorld(dungeon.leave()); saveProgress(); }
+    else { saveProgress(); switchWorld(dungeon.enter(engine)); }
+    return;
+  }
   if (!near) return;
+  if (engine.coopGuest && near.type === 'loot') { coop.command({ kind: 'take', item: near.target.item.id }); return; }
+  if (engine.coopGuest && near.type === 'chest') { coop.command({ kind: 'chest', index: engine.chests.indexOf(near.target) }); return; }
+  if (engine.coopGuest && near.type === 'lore') { coop.command({ kind: 'lore', index: engine.loreTomes.indexOf(near.target) }); openDialogue(near.target.title, near.target.pages); return; }
 
   if (near.type === 'grave') {
     const idx = engine.graveMarkers.indexOf(near.target);
@@ -440,12 +506,14 @@ function handleInteract() {
     if (!near.target.read) {
       near.target.read = true;
       engine.loreDiscovered++;
+      engine.coopXp += 45;
       if (engine.grantXp(45)) pushLog(`LEVEL UP -> Lv.${engine.build.level}! +1 Passive Point!`);
     }
     openDialogue(near.target.title, near.target.pages);
   } else if (near.type === 'chest' && !near.target.opened) {
     near.target.opened = true;
     engine.build.gold += near.target.gold;
+    engine.coopGold += near.target.gold; engine.coopXp += near.target.xp;
     pushLog(`Opened Chest: +${near.target.gold}g, +${near.target.xp} XP`);
     if (engine.grantXp(near.target.xp)) showToast(`LEVEL UP! LV.${engine.build.level} (+1 PASSIVE POINT)`);
   } else if (near.type === 'campfire') {
@@ -454,6 +522,8 @@ function handleInteract() {
     engine.flasks = engine.build.computed.maxFlasks || 3;
     engine.playerBleedTimer = 0;
     engine.lastCampfire = { x: near.target.x, y: near.target.y };
+    campaign.rested = true;
+    saveProgress();
     pushLog('Rested by Campfire: Checkpoint bound, Full HP & Flasks refilled.');
     showToast('CAMPFIRE CHECKPOINT — HP & FLASKS FULL');
   }
@@ -574,7 +644,7 @@ function refreshPanels() {
     .map((slot) => {
       const it = b.equipment[slot];
       if (!it) return `<div class="gear-row">[${slot.toUpperCase()}] Empty</div>`;
-      return `<div class="gear-row" style="border-color:rgb(${it.rgb.map((x) => Math.round(x * 200)).join(',')});"><strong>[${slot.toUpperCase()}] ${it.name}</strong><br><span style="color:#8ce99a;">${formatItemMods(it)}</span></div>`;
+      return `<div class="gear-row" style="border-color:rgb(${it.rgb.map((x) => Math.round(x * 200)).join(',')});"><strong>[${slot.toUpperCase()}] ${escapeHtml(it.name)}</strong><br><span style="color:#8ce99a;">${escapeHtml(formatItemMods(it))}</span></div>`;
     })
     .join('');
 
@@ -582,7 +652,7 @@ function refreshPanels() {
   for (const it of b.backpack) {
     const btn = document.createElement('button');
     btn.className = 'gear-row';
-    btn.innerHTML = `<strong>${it.name}</strong> <span style="color:#74c0fc;">[${it.slot}]</span><br><span style="color:#a9f5d0;">${formatItemMods(it)}</span>`;
+    btn.innerHTML = `<strong>${escapeHtml(it.name)}</strong> <span style="color:#74c0fc;">[${it.slot}]</span><br><span style="color:#a9f5d0;">${escapeHtml(formatItemMods(it))}</span>`;
     btn.onclick = () => {
       const eq = b.equipFromBackpack(it.id);
       if (eq) {
@@ -624,6 +694,9 @@ function refreshPanels() {
 }
 
 function toggleModal(which) {
+  resetGameplayInput();
+  atlas.close();
+  journalModal.style.display = 'none';
   const target = which === 'craft' ? craftModal : which === 'gear' ? gearModal : treeModal;
   const open = target.style.display !== 'block';
   craftModal.style.display = 'none';
@@ -635,12 +708,26 @@ function toggleModal(which) {
   }
 }
 
+function gamePanelOpen() {
+  return atlas.isOpen || [craftModal, gearModal, treeModal, journalModal].some(panel => panel.style.display === 'block');
+}
+
+function toggleAtlas() {
+  craftModal.style.display = gearModal.style.display = treeModal.style.display = journalModal.style.display = 'none';
+  resetGameplayInput();
+  atlas.toggle();
+}
+minimapCanvas.style.cursor = 'pointer';
+minimapCanvas.title = 'B · Карта мира / World atlas';
+minimapCanvas.onclick = toggleAtlas;
+
 function renderMinimap() {
   const w = minimapCanvas.width;
   const h = minimapCanvas.height;
   minimapCtx.drawImage(minimapBgCanvas, 0, 0);
-  const toMapX = (wx) => ((wx + WORLD_SIZE * 0.5) / WORLD_SIZE) * w;
-  const toMapY = (wy) => ((wy + WORLD_SIZE * 0.5) / WORLD_SIZE) * h;
+  const extent = worldMap.isDungeon ? 600 : WORLD_SIZE;
+  const toMapX = (wx) => ((wx + extent * 0.5) / extent) * w;
+  const toMapY = (wy) => ((wy + extent * 0.5) / extent) * h;
 
   minimapCtx.fillStyle = '#66d9e8';
   for (const t of engine.loreTomes) minimapCtx.fillRect(toMapX(t.x) - 1.5, toMapY(t.y) - 1.5, 3, 3);
@@ -685,16 +772,32 @@ function renderMinimap() {
   minimapCtx.closePath();
   minimapCtx.fill();
   minimapCtx.restore();
+  atlas.update();
 }
 
 // Craft Turntable Canvas Controls (Download(1).mp4: RMB/Drag spin + wheel zoom!)
-craftPreviewCanvas.addEventListener('mousedown', (e) => {
+craftPreviewCanvas.style.touchAction = 'none';
+craftPreviewCanvas.addEventListener('pointerdown', (e) => {
+  if (craftPointerId !== null || (e.button !== 0 && e.button !== 2) || craftModal.style.display !== 'block') return;
+  e.preventDefault();
+  craftPointerId = e.pointerId;
   craftDragging = true;
   craftLastX = e.clientX;
+  craftPreviewCanvas.setPointerCapture?.(e.pointerId);
 });
-window.addEventListener('mouseup', () => (craftDragging = false));
-window.addEventListener('mousemove', (e) => {
-  if (!craftDragging) return;
+const endCraftDrag = (e) => {
+  if (e.pointerId !== craftPointerId) return;
+  const pointerId = craftPointerId;
+  craftPointerId = null;
+  craftDragging = false;
+  if (craftPreviewCanvas.hasPointerCapture?.(pointerId)) craftPreviewCanvas.releasePointerCapture(pointerId);
+};
+window.addEventListener('pointerup', endCraftDrag);
+window.addEventListener('pointercancel', endCraftDrag);
+craftPreviewCanvas.addEventListener('lostpointercapture', endCraftDrag);
+craftPreviewCanvas.addEventListener('contextmenu', e => e.preventDefault());
+craftPreviewCanvas.addEventListener('pointermove', (e) => {
+  if (!craftDragging || e.pointerId !== craftPointerId) return;
   craftYaw += (e.clientX - craftLastX) * 0.025;
   craftLastX = e.clientX;
 });
@@ -719,7 +822,7 @@ document.getElementById('close-gear-btn').onclick = () => (gearModal.style.displ
 document.getElementById('close-tree-btn').onclick = () => (treeModal.style.display = 'none');
 document.getElementById('rain-btn').onclick = () => pushLog(engine.toggleRainStorm());
 document.getElementById('mode-btn').onclick = () => pushLog(engine.toggleCombatMode());
-document.getElementById('new-map-btn').onclick = () => generateRealm();
+document.getElementById('new-map-btn').onclick = () => { saveProgress(); openStartMenu(); showToast(currentLang === 'ru' ? 'Выбери сид и нажми «Войти» для нового мира' : 'Choose a seed and enter a new realm'); };
 document.getElementById('hide-hud-btn').onclick = () => {
   hudVisible = !hudVisible;
   hudOverlay.style.display = hudVisible ? 'block' : 'none';
@@ -802,6 +905,7 @@ if (touchJoyZone && touchJoyKnob) {
 
   touchJoyZone.addEventListener('touchstart', (e) => {
     e.preventDefault();
+    if (inputSuspended || menuOpen || dialogueOpen || gamePanelOpen()) { resetJoy(); return; }
     if (touchJoyId !== null) return;
     const t = e.changedTouches[0];
     touchJoyId = t.identifier;
@@ -809,6 +913,7 @@ if (touchJoyZone && touchJoyKnob) {
   }, { passive: false });
   touchJoyZone.addEventListener('touchmove', (e) => {
     e.preventDefault();
+    if (inputSuspended || menuOpen || dialogueOpen || gamePanelOpen()) { resetJoy(); return; }
     for (const t of e.changedTouches) {
       if (t.identifier === touchJoyId) {
         updateJoyFromPoint(t.clientX, t.clientY);
@@ -825,8 +930,9 @@ if (touchJoyZone && touchJoyKnob) {
 document.querySelectorAll('#touch-actions .touch-btn').forEach((btn) => {
   const triggerTouchAct = (e) => {
     e.preventDefault();
-    if (!engine || menuOpen) return;
+    if (!engine || inputSuspended || document.hidden || menuOpen || gamePanelOpen()) return;
     const act = btn.dataset.tact;
+    if (dialogueOpen && act !== 'use') return;
     if (act === 'atk') applyActionOutcome(engine.triggerCleave());
     else if (act === 'parry') applyActionOutcome(engine.triggerShieldBash());
     else if (act === 'rend') applyActionOutcome(engine.triggerRend());
@@ -836,8 +942,11 @@ document.querySelectorAll('#touch-actions .touch-btn').forEach((btn) => {
     else if (act === 'mount') pushLog(engine.toggleMount());
     else if (act === 'use') handleInteract();
   };
-  btn.addEventListener('touchstart', triggerTouchAct, { passive: false });
-  btn.addEventListener('click', triggerTouchAct);
+  btn.addEventListener('pointerdown', e => { if (e.button === 0) triggerTouchAct(e); });
+  // Native keyboard activation has no preceding pointerdown; compatibility
+  // clicks from mouse/touch do and must not fire the action twice.
+  btn.addEventListener('click', e => { if (e.detail === 0) triggerTouchAct(e); });
+  btn.addEventListener('contextmenu', e => e.preventDefault());
 });
 const multiplayer = new RoomMultiplayer({
   onStatus: (state, code, count = 1) => {
@@ -852,11 +961,17 @@ const multiplayer = new RoomMultiplayer({
     if (mpCopyBtn) mpCopyBtn.style.display = code && (state === 'host' || state === 'connecting') ? 'inline-block' : 'none';
   },
   onRealmSync: (seed) => {
+    saveProgress();
     menuSeedInput.value = String(seed);
     generateRealm(seed, selectedArch);
   },
   onToast: (msg) => showToast(msg, 3.2)
 });
+
+const coop = new CoopSession(multiplayer, () => engine, scene => {
+  if (scene === 'archive' && !dungeon.active) switchWorld(dungeon.enter(engine));
+  else if (scene === 'surface' && dungeon.active) switchWorld(dungeon.leave());
+}, () => campaign, message => { showToast(message); refreshPanels(); });
 
 function copyRoomInviteLink(code) {
   if (!code) return;
@@ -916,17 +1031,21 @@ try {
 let pinchDist0 = 0;
 let pinchZoom0 = 1.38;
 canvas.addEventListener('touchstart', (e) => {
+  if (inputSuspended || menuOpen || dialogueOpen || gamePanelOpen()) { pinchDist0 = 0; return; }
   if (e.touches.length === 2) {
     pinchDist0 = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY) || 1;
     pinchZoom0 = cam.targetZoom;
   }
 }, { passive: true });
 canvas.addEventListener('touchmove', (e) => {
+  if (inputSuspended || menuOpen || dialogueOpen || gamePanelOpen()) { pinchDist0 = 0; return; }
   if (e.touches.length === 2 && pinchDist0 > 0) {
     const d = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
     cam.targetZoom = clamp(pinchZoom0 * (d / pinchDist0), 0.52, 3.0);
   }
 }, { passive: true });
+canvas.addEventListener('touchend', () => { pinchDist0 = 0; });
+canvas.addEventListener('touchcancel', () => { pinchDist0 = 0; });
 
 menuRandSeedBtn.onclick = () => {
   menuSeedInput.value = String(Math.floor(Math.random() * 900000) + 100000);
@@ -943,6 +1062,7 @@ menuStartBtn.addEventListener('touchend', (e) => {
 document.querySelectorAll('.skill-slot').forEach((el) => {
   el.addEventListener('click', (e) => {
     e.stopPropagation();
+    if (inputSuspended || document.hidden || menuOpen || dialogueOpen || gamePanelOpen()) return;
     const s = el.dataset.skill;
     if (s === 'flask') applyActionOutcome(engine.useHealingFlask());
     else if (s === '1') applyActionOutcome(engine.triggerCleave());
@@ -961,18 +1081,35 @@ document.querySelectorAll('.skill-slot').forEach((el) => {
 });
 
 window.addEventListener('keydown', (e) => {
+  // Keep the explicit save binding available in menu fields; Ctrl+F5 and other
+  // browser shortcuts retain their native behaviour.
+  if (e.code === 'F5' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.isComposing && e.keyCode !== 229) {
+    e.preventDefault();
+    if (!e.repeat && !inputSuspended && !document.hidden) saveProgress(true);
+    return;
+  }
+  if (!isGameKeyboardEvent(e)) { resetGameplayInput(); return; }
+  if (inputSuspended || document.hidden) return;
+  if ((e.code === 'Enter' || e.code === 'Space') && e.target.closest?.('button, [role="button"]')) return;
+  if (e.repeat) {
+    if (['Tab', 'Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.code)) e.preventDefault();
+    return;
+  }
   if (menuOpen) {
     if (e.code === 'Escape' && hasEnteredOnce) enterRealmFromMenu();
     else if (e.code === 'Enter') enterRealmFromMenu();
     return;
   }
-  if (e.code === 'Tab' || e.code === 'Space') e.preventDefault();
-  if (e.repeat) {
-    keys.add(e.code);
-    return;
-  }
-
+  if (['Tab', 'Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.code)) e.preventDefault();
+  if (gamePanelOpen() && !['Escape', 'KeyB', 'KeyJ', 'KeyK', 'KeyC', 'KeyP'].includes(e.code)) return;
+  if (dialogueOpen && !['Escape', 'KeyE', 'KeyJ'].includes(e.code)) return;
+  if (e.code === 'F2') { document.body.classList.toggle('expanded-hud'); return; }
+  if (e.code === 'KeyJ') { toggleJournal(); return; }
+  if (e.code === 'KeyB') { toggleAtlas(); return; }
   if (e.code === 'Escape') {
+    resetGameplayInput();
+    atlas.close();
+    journalModal.style.display = 'none';
     craftModal.style.display = 'none';
     gearModal.style.display = 'none';
     treeModal.style.display = 'none';
@@ -1010,20 +1147,24 @@ window.addEventListener('keydown', (e) => {
   } else if (e.code === 'Space' || e.code === 'Digit5') {
     engine.triggerDash();
   } else if (e.code === 'KeyM') {
-    generateRealm();
+    saveProgress(); openStartMenu();
   } else if (e.code === 'KeyH') {
     hudVisible = !hudVisible;
     hudOverlay.style.display = hudVisible ? 'block' : 'none';
   }
 
-  keys.add(e.code);
+  inputState.press(e);
 });
 
-window.addEventListener('keyup', (e) => keys.delete(e.code));
-window.addEventListener('blur', () => keys.clear());
+window.addEventListener('keyup', (e) => inputState.release(e.code));
+window.addEventListener('blur', () => { inputSuspended = true; resetGameplayInput(); });
+window.addEventListener('focus', () => { inputSuspended = false; resetGameplayInput(); lastTime = performance.now(); });
+window.addEventListener('pointercancel', resetGameplayInput);
+document.addEventListener('focusin', e => { if (isTextEntry(e.target)) resetGameplayInput(); });
 
 canvas.addEventListener('mousedown', (e) => {
-  if (menuOpen || dialogueOpen) return;
+  if (isTextEntry(document.activeElement)) document.activeElement.blur();
+  if (inputSuspended || document.hidden || e.ctrlKey || e.altKey || e.metaKey || menuOpen || dialogueOpen || gamePanelOpen()) return;
   const rect = canvas.getBoundingClientRect();
   const sx = e.clientX - rect.left;
   const sy = e.clientY - rect.top;
@@ -1050,7 +1191,7 @@ canvas.addEventListener('mousedown', (e) => {
 window.addEventListener(
   'wheel',
   (e) => {
-    if (craftModal.style.display === 'block') return;
+    if (inputSuspended || menuOpen || dialogueOpen || gamePanelOpen() || e.target !== canvas) return;
     e.preventDefault();
     cam.targetZoom = clamp(cam.targetZoom * (1 - e.deltaY * 0.0011), 0.52, 3.0);
   },
@@ -1058,26 +1199,162 @@ window.addEventListener(
 );
 window.addEventListener('resize', resizeAll);
 
+
+const qualityRow = document.createElement('div'); qualityRow.className = 'menu-row';
+qualityRow.innerHTML = '<span id="quality-label"></span><div class="menu-seg" id="quality-options"></div>';
+menuStartBtn.before(qualityRow);
+const extras = document.createElement('div'); extras.className = 'btn-row';
+extras.innerHTML = '<button class="ascii-btn" id="leave-room" type="button"></button><button class="ascii-btn" id="sound-toggle" type="button"></button><button class="ascii-btn" id="resume-save" type="button"></button><button class="ascii-btn" id="save-game" type="button"></button>';
+menuStartBtn.before(extras);
+const saveStatus = document.createElement('div'); saveStatus.className = 'save-line'; menuStartBtn.after(saveStatus);
+const performanceLine = document.createElement('div'); performanceLine.className = 'performance-line'; performanceLine.id = 'performance-line'; document.getElementById('controls-panel').append(performanceLine);
+const questPanel = document.createElement('div'); questPanel.className = 'progress-panel'; questPanel.id = 'quest-panel'; hudOverlay.append(questPanel);
+const journalModal = document.createElement('div'); journalModal.className = 'modal-panel'; journalModal.id = 'journal-modal'; hudOverlay.append(journalModal);
+
+function setQuality(level) {
+  const resolved = level === 'auto' ? perf.level : level;
+  ascii.setQuality(resolved); if (engine) engine.quality = resolved;
+}
+function updateExtraUI() {
+  const ru = currentLang === 'ru';
+  document.getElementById('quality-label').textContent = ru ? 'Производительность:' : 'Graphics quality:';
+  const opts = document.getElementById('quality-options'); opts.replaceChildren();
+  for (const [mode, label] of [['auto', ru ? 'Авто' : 'Auto'], ['low', ru ? 'Быстро' : 'Fast'], ['balanced', ru ? 'Баланс' : 'Balanced'], ['high', ru ? 'Красиво' : 'High']]) {
+    const btn = document.createElement('button'); btn.type = 'button'; btn.className = 'ascii-btn' + (mode === qualityMode ? ' active' : ''); btn.textContent = label;
+    btn.onclick = () => { qualityMode = mode; setQuality(mode); savePrefs(); updateExtraUI(); }; opts.append(btn);
+  }
+  const leaveBtn = document.getElementById('leave-room'); leaveBtn.textContent = ru ? 'Выйти из комнаты' : 'Leave room'; leaveBtn.onclick = () => { multiplayer.disconnect(); engine.coopGuest = false; showToast(ru ? 'Комната отключена' : 'Room disconnected'); };
+  const soundBtn = document.getElementById('sound-toggle'); soundBtn.textContent = (ru ? 'Звук: ' : 'Sound: ') + (sound.enabled ? 'ON' : 'OFF');
+  soundBtn.onclick = () => { sound.setEnabled(!sound.enabled); if (sound.enabled) sound.unlock().catch(() => {}); savePrefs(); updateExtraUI(); };
+  const resumeBtn = document.getElementById('resume-save'); resumeBtn.textContent = ru ? 'Загрузить сохранение' : 'Load saved game'; resumeBtn.disabled = !savedGame;
+  resumeBtn.onclick = loadProgress;
+  const saveBtn = document.getElementById('save-game'); saveBtn.textContent = ru ? 'Сохранить [F5]' : 'Save [F5]'; saveBtn.onclick = () => saveProgress(true);
+  updateQuestUI();
+}
+function saveProgress(announce = false) {
+  if (!engine || !savingEnabled) return false;
+  const source = dungeon.active ? { ...dungeon.surface, ...dungeon.persistenceState() } : engine;
+  const ok = writeSave(source, campaign.serialize());
+  if (ok) { savedGame = readSave(); saveStatus.textContent = currentLang === 'ru' ? 'Прогресс сохранён · ' + new Date().toLocaleTimeString('ru-RU') : 'Progress saved · ' + new Date().toLocaleTimeString('en-GB'); }
+  else saveStatus.textContent = currentLang === 'ru' ? 'Сохранение недоступно: проверь место в браузере' : 'Save unavailable: check browser storage';
+  if (announce) showToast(ok ? currentLang === 'ru' ? 'ПРОГРЕСС СОХРАНЁН' : 'PROGRESS SAVED' : currentLang === 'ru' ? 'НЕ УДАЛОСЬ СОХРАНИТЬ' : 'SAVE FAILED');
+  return ok;
+}
+function switchWorld(next) {
+  engine = next; worldMap = next.worldMap; engine.quality = qualityMode === 'auto' ? perf.level : qualityMode;
+  worldMap.renderMinimap(minimapBgCanvas.getContext('2d'), minimapBgCanvas.width, minimapBgCanvas.height);
+  cam.x = engine.x; cam.y = engine.y - 34 - ((engine.z || 0) * LIFT_Z) / WORLD_TILT_Y;
+  dialogueOpen = false; dialogueBoxEl.style.display = 'none'; resetGameplayInput(); refreshPanels();
+}
+function loadProgress() {
+  if (!savedGame || multiplayer.roomCode) { showToast(currentLang === 'ru' ? 'Для загрузки выйди из сетевой комнаты' : 'Leave the room before loading'); return; }
+  const data = savedGame;
+  selectedArch = data.build.archetypeId; menuSeedInput.value = String(data.seed); generateRealm(data.seed, selectedArch);
+  restoreGame(engine, data); campaign = new Campaign(data.campaign); switchWorld(engine);
+  hasEnteredOnce = true; savingEnabled = true; enterRealmFromMenu();
+  showToast(currentLang === 'ru' ? 'СОХРАНЕНИЕ ЗАГРУЖЕНО' : 'SAVED GAME LOADED');
+}
+function journalStateKey() {
+  const active = campaign.contracts.active;
+  const camp = engine.campfires.findIndex(f => Math.hypot(f.x - engine.x, f.y - engine.y) <= 110);
+  return [currentLang, engine.worldMap.seed, engine.sceneId, engine.build.level, camp, campaign.completed.size,
+    campaign.contracts.completed, active?.id, active?.progress].join(':');
+}
+function updateQuestUI() {
+  if (!engine) return;
+  const ru = currentLang === 'ru', q = campaign.current();
+  const count = q ? Math.min(q.goal, campaign.progress(q, engine)) : 1;
+  const contract = campaign.contracts.active;
+  const horse = engine.getHorseStatus?.();
+  const signature = [ru, q?.id, count, dungeon.active, dungeon.wave, dungeon.completed, contract?.id, contract?.progress, campaign.contracts.completed, horse?.state, Math.floor((horse?.distance || 0) / 25), journalStateKey()].join(':');
+  if (questPanel.dataset.state === signature) return;
+  questPanel.dataset.state = signature;
+  questPanel.replaceChildren();
+  const kicker = document.createElement('div'); kicker.className = 'progress-kicker'; kicker.textContent = dungeon.active ? (ru ? 'ЗАТОНУВШИЙ АРХИВ' : 'THE SUNKEN ARCHIVE') : (ru ? 'ПУТЬ СТРАННИКА' : 'THE WANDERER’S PATH');
+  const title = document.createElement('div'); title.className = 'progress-name'; title.textContent = dungeon.active ? (dungeon.completed ? ru ? 'Архив освобождён' : 'Archive cleared' : (ru ? 'Волна ' : 'Wave ') + Math.max(1, dungeon.wave) + ' / 3') : q ? (ru ? q.ru : q.en) : (ru ? 'Путь пройден' : 'Journey complete');
+  const desc = document.createElement('div'); desc.className = 'progress-desc'; desc.textContent = dungeon.active ? (ru ? 'Вернуться можно через разлом на юге' : 'Return through the southern rift') : q ? (ru ? q.descRu : q.descEn) + ' · ' + count + '/' + q.goal : (ru ? 'Исследуй архипелаг и победи его хранителей' : 'Explore the archipelago and challenge its guardians');
+  const meter = document.createElement('div'); meter.className = 'progress-meter'; const fill = document.createElement('div'); fill.className = 'progress-fill'; fill.style.width = (q ? count / q.goal * 100 : 100) + '%'; meter.append(fill);
+  const link = document.createElement('button'); link.className = 'small-link'; link.textContent = ru ? '[J] Журнал странника' : '[J] Wanderer’s journal'; link.onclick = toggleJournal;
+  questPanel.append(kicker, title, desc, meter, link);
+  if (contract) {
+    const tracker = document.createElement('button'); tracker.className = 'small-link contract-tracker'; tracker.type = 'button';
+    tracker.textContent = (campaign.contracts.ready() ? '✓ ' : '◇ ') + contractTitle(contract, ru) + ' · ' + contract.progress + '/' + contract.goal;
+    tracker.onclick = toggleJournal; questPanel.append(tracker);
+  }
+  const horseLabels = ru
+    ? { planning: 'Жеребец ищет путь', coming: 'Жеребец идёт', ready: '[F/6] В седло', blocked: 'Путь жеребцу перекрыт · [G] повторить', waiting: 'Жеребец ждёт у прохода', out_of_range: 'Жеребец далеко — подойди ближе' }
+    : { planning: 'Stallion is finding a route', coming: 'Stallion is coming', ready: '[F/6] Mount up', blocked: 'Horse route blocked · [G] retry', waiting: 'Stallion is waiting at a passage', out_of_range: 'Stallion is too far — move closer' };
+  if (horseLabels[horse?.state]) {
+    const line = document.createElement('div'); line.className = 'horse-call-status'; line.id = 'horse-call-status';
+    line.textContent = horseLabels[horse.state] + (horse.calling ? ' · ' + Math.round(horse.distance) + (ru ? ' м · G: отмена' : ' m · G: cancel') : '');
+    questPanel.append(line);
+  }
+  if (journalModal.style.display === 'block' && journalModal.dataset.state !== journalStateKey()) renderJournalContents();
+}
+function renderJournalContents() {
+  const ru = currentLang === 'ru';
+  journalModal.dataset.state = journalStateKey();
+  journalModal.replaceChildren(); const head = document.createElement('div'); head.className = 'modal-head'; head.textContent = ru ? 'ЖУРНАЛ СТРАННИКА' : 'WANDERER’S JOURNAL';
+  const close = document.createElement('button'); close.className = 'ascii-btn'; close.textContent = '×'; close.onclick = () => journalModal.style.display = 'none'; head.append(close); journalModal.append(head);
+  for (const q of QUESTS) { const row = document.createElement('div'); row.className = 'journal-entry' + (campaign.completed.has(q.id) ? ' done' : ''); row.textContent = (campaign.completed.has(q.id) ? '[✓] ' : '[ ] ') + (ru ? q.ru + ' — ' + q.descRu : q.en + ' — ' + q.descEn) + ' · ' + q.xp + ' XP / ' + q.gold + ' G'; journalModal.append(row); }
+  renderContractBoard(journalModal, campaign.contracts, engine, {
+    ru, name: point => atlas.name(point, ru),
+    onChange(event, result) {
+      if (event === 'claimed') { sound.sound('reward'); showToast((ru ? 'КОНТРАКТ ВЫПОЛНЕН: +' : 'CONTRACT COMPLETE: +') + result.xp + ' XP · +' + result.gold + ' G'); refreshPanels(); }
+      else showToast(event === 'accepted' ? ru ? 'КОНТРАКТ ПРИНЯТ' : 'CONTRACT ACCEPTED' : ru ? 'КОНТРАКТ ОТМЕНЁН' : 'CONTRACT ABANDONED');
+      saveProgress(); renderJournalContents(); updateQuestUI();
+    },
+    onWaypoint(target) { if (target) { toggleAtlas(); atlas.select(target); } }
+  });
+}
+function toggleJournal() {
+  atlas.close();
+  if (journalModal.style.display === 'block') { journalModal.style.display = 'none'; return; }
+  craftModal.style.display = gearModal.style.display = treeModal.style.display = 'none';
+  renderJournalContents();
+  journalModal.style.display = 'block';
+}
+document.querySelectorAll('#menu-lang-seg button').forEach(b => b.addEventListener('click', updateExtraUI));
+window.addEventListener('pagehide', () => saveProgress());
+document.addEventListener('visibilitychange', () => {
+  inputSuspended = document.hidden || !document.hasFocus();
+  resetGameplayInput();
+  lastTime = performance.now();
+  if (document.hidden) saveProgress();
+});
+setQuality(qualityMode);
+
 resizeAll();
-generateRealm(Number(menuSeedInput.value) || 842109, selectedArch);
-openStartMenu();
+generateRealm(savedGame?.seed || Number(menuSeedInput.value) || 842109, savedGame?.build.archetypeId || selectedArch);
+if (savedGame) {
+  const data = savedGame; restoreGame(engine, data); campaign = new Campaign(data.campaign); selectedArch = engine.build.archetypeId;
+  switchWorld(engine); hasEnteredOnce = true;
+}
+openStartMenu(); updateExtraUI();
+
 
 let lastTime = performance.now();
 let elapsed = 0;
 
 function loop(now) {
   requestAnimationFrame(loop);
-  const dt = Math.min((now - lastTime) / 1000, 0.05);
+  const modalOpen = gamePanelOpen();
+  const inputPolicy = gameplayInputPolicy({ hidden: document.hidden, blurred: inputSuspended, menu: menuOpen, panel: modalOpen, dialogue: dialogueOpen, editing: isTextEntry(document.activeElement), room: !!multiplayer.roomCode });
+  if (inputPolicy.blocked && !gameplayWasBlocked) resetGameplayInput();
+  gameplayWasBlocked = inputPolicy.blocked;
+  if (inputPolicy.background && inputPolicy.paused) { lastTime = now; return; }
+  const paused = inputPolicy.paused;
+  if (paused && now - lastMenuFrame < (menuOpen ? 200 : 33)) { lastTime = now; return; }
+  lastMenuFrame = now;
+  const cpuStart = performance.now();
+  const frameInterval = now - lastTime;
+  const dt = paused ? 0 : Math.max(0, Math.min(frameInterval / 1000, 0.05));
   lastTime = now;
   elapsed += dt;
 
-  const kbFwd = (keys.has('KeyW') || keys.has('ArrowUp') ? 1 : 0) - (keys.has('KeyS') || keys.has('ArrowDown') ? 1 : 0);
-  const kbRight = (keys.has('KeyD') || keys.has('ArrowRight') ? 1 : 0) - (keys.has('KeyA') || keys.has('ArrowLeft') ? 1 : 0);
-  const forward = menuOpen ? 0 : clamp(kbFwd + (-touchMoveY), -1, 1);
-  const right = menuOpen ? 0 : clamp(kbRight + touchMoveX, -1, 1);
-  const sprint = !menuOpen && (keys.has('ShiftLeft') || keys.has('ShiftRight') || touchSprint);
+  const { forward, right, sprint } = inputState.movement({ blocked: inputPolicy.blocked, touchX: touchMoveX, touchY: touchMoveY, touchSprint });
 
-  const res = engine.update(dt, elapsed, { forward, right, sprint });
+  const res = paused ? { xpGained: 0, messages: [] } : engine.update(dt, elapsed, { forward, right, sprint });
   if (res.xpGained > 0 && engine.grantXp(res.xpGained)) {
     showToast(`LEVEL UP! LV.${engine.build.level} (+1 PASSIVE POINT [P])`);
     refreshPanels();
@@ -1115,21 +1392,34 @@ function loop(now) {
       swordFx: engine.build.computed.swordFx,
       armorId: engine.build.armorMaterialId,
       armorHex: engine.build.computed.armorMaterial?.hex || '#74c0fc',
-      lv: engine.build.level
+      lv: engine.build.level,
+      hp: engine.hp,
+      scene: engine.sceneId || 'surface',
+      stats: Object.fromEntries(['minDmg', 'maxDmg', 'critChance', 'critMult', 'executePct', 'stunBonus', 'bleedChance'].map(key => [key, engine.build.computed[key] || 0]))
     });
   }
 
-  // 100% Pure ASCII Render over #000000!
+  sound.update(engine, elapsed, paused);
+  if (!paused) {
+    dungeon.update(dt, campaign, (event, wave) => { sound.sound('reward'); showToast(event === 'complete' ? currentLang === 'ru' ? 'АРХИВ ОСВОБОЖДЁН · РЕЛИКВИЯ В РЮКЗАКЕ' : 'ARCHIVE CLEARED · RELIC IN BACKPACK' : (currentLang === 'ru' ? 'ВОЛНА ' : 'WAVE ') + wave + ' / 3'); });
+    campaign.update(engine, q => { sound.sound('reward'); showToast((currentLang === 'ru' ? 'ЗАДАНИЕ ВЫПОЛНЕНО: ' + q.ru : 'QUEST COMPLETE: ' + q.en) + ' +' + q.xp + ' XP'); refreshPanels(); saveProgress(); });
+  }
+  if (now - lastSaveTime >= 15000 && savingEnabled && !paused) { saveProgress(); lastSaveTime = now; }
+  coop.tick(now);
+  if (engine.coopGuest && dungeon.active) { dungeon.wave = engine.dungeonWave || 1; dungeon.completed = !!engine.dungeonCompleted; }
+  // Pure ASCII scene and portal
   engine.render(ascii, cam, elapsed);
+  dungeon.render(ascii, cam, elapsed, engine);
   ascii.render();
 
   if (craftModal.style.display === 'block') {
-    if (!craftDragging) craftYaw += dt * 0.45;
+    if (!craftDragging) craftYaw += Math.min(frameInterval / 1000, 0.05) * 0.45;
     renderCraftPreviewScene(craftRenderer, 460, 300, craftYaw, craftZoom, engine.build, elapsed);
     craftRenderer.render();
   }
 
-  if (hudVisible) {
+  if (hudVisible && now - lastHudFrame >= 100) {
+    lastHudFrame = now;
     const b = engine.build;
     const c = b.computed;
     const archName = ARCHETYPES[b.archetypeId].name.toUpperCase();
@@ -1137,7 +1427,7 @@ function loop(now) {
     const cbtTag = engine.combatTimer > 0 ? 'COMBAT' : 'REST';
     const shStr = engine.guardShield > 0 ? ` +${Math.round(engine.guardShield)}` : '';
     const wndStr = engine.playerBleedTimer > 0 ? ' [BLEED!]' : engine.hp / c.maxHp < 0.3 ? ' [CRIT HP!]' : '';
-    hudTitleEl.textContent = `+-- [LV.${b.level} ${archName} | ${mTag}/${cbtTag}] `.padEnd(39, '-') + '+';
+    hudTitleEl.textContent = `LV.${b.level} ${archName} · ${mTag}/${cbtTag}`;
     hudHpEl.textContent = `HP      ${makeBar(engine.hp, c.maxHp)} ${String(Math.round(engine.hp)).padStart(3)}/${c.maxHp}${shStr}${wndStr}`;
     hudStaminaEl.textContent = `STAMINA ${makeBar(engine.stamina, c.maxStamina)} ${String(Math.round(engine.stamina)).padStart(3)}/${c.maxStamina}`;
     hudXpEl.textContent = `XP      ${makeBar(b.xp, b.xpToNext)} ${String(b.xp).padStart(3)}/${b.xpToNext}`;
@@ -1163,7 +1453,8 @@ function loop(now) {
       engine.enemies.find((e) => e.alive && e.isBoss && Math.hypot(e.x - engine.x, e.y - engine.y) < 320);
     if (activeBoss) {
       bossBarWrap.style.display = 'block';
-      bossNameEl.textContent = `${activeBoss.name} • Lv ${activeBoss.lv}`;
+      const phaseLabel = currentLang === 'ru' ? 'ФАЗА' : 'PHASE';
+      bossNameEl.textContent = `${activeBoss.name} • Lv ${activeBoss.lv} · ${phaseLabel} ${activeBoss.bossPhase || 1}/3`;
       bossFillEl.style.width = `${clamp((activeBoss.hp / activeBoss.maxHp) * 100, 0, 100)}%`;
     } else {
       bossBarWrap.style.display = 'none';
@@ -1185,9 +1476,11 @@ function loop(now) {
     if (tbDash)  tbDash.classList.toggle('cd', engine.dashCooldown > 0);
     if (tbFlask) tbFlask.classList.toggle('cd', engine.flaskCooldown > 0 || engine.flasks <= 0);
 
-    renderMinimap();
+    if (now - lastMapFrame >= 200) { renderMinimap(); lastMapFrame = now; }
+    updateQuestUI();
+    performanceLine.textContent = Math.round(1000 / perf.frameMs) + ' FPS · ' + (qualityMode === 'auto' ? 'AUTO / ' : '') + engine.quality.toUpperCase() + ' · ' + (ascii.normalCount + ascii.glowCount + (ascii.terrainCount || 0)).toLocaleString() + (currentLang === 'ru' ? ' симв.' : ' glyphs');
 
-    const near = !dialogueOpen ? engine.getNearbyInteractable() : null;
+    const near = !dialogueOpen ? (dungeon.nearby(engine, currentLang === 'ru') || engine.getNearbyInteractable()) : null;
     if (near) {
       interactPromptEl.textContent = near.label;
       interactPromptEl.style.display = 'block';
@@ -1200,6 +1493,8 @@ function loop(now) {
     toastTimer -= dt;
     if (toastTimer <= 0) toastBannerEl.style.display = 'none';
   }
+  lastCpuMs = performance.now() - cpuStart;
+  if (!paused && perf.sample(frameInterval, lastCpuMs, now, qualityMode === 'auto')) setQuality('auto');
 }
 
 requestAnimationFrame(loop);

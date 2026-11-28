@@ -1,10 +1,11 @@
 import { Ascii3DBuffer, rotZ, clamp, lerp } from '../engine/Ascii3DRasterizer.js';
 
 const sharedBuf = new Ascii3DBuffer(64, 64, 110, 110, false);
+const animationBuffers = new Map();
 
 export function hexToRgb(hex) {
-  const h = (hex || '#9aa6b4').replace('#', '');
-  if (h.length !== 6) return [0.62, 0.66, 0.72];
+  const h = typeof hex === 'string' ? hex.replace(/^#/, '') : '';
+  if (!/^[0-9a-f]{6}$/i.test(h)) return [0.62, 0.66, 0.72];
   return [
     parseInt(h.slice(0, 2), 16) / 255,
     parseInt(h.slice(2, 4), 16) / 255,
@@ -96,11 +97,39 @@ export function emitPureAscii3DSprite({
   elapsed = 0,
   glowMask = false,
   enableMultiSize = false,
+  cacheKey = null,
   buildModel
 }) {
-  sharedBuf.resize(cols, rows, worldSpan, worldSpan, isReflection);
-  buildModel(sharedBuf);
-  sharedBuf.flushToAscii({
+  if (renderer.queueWorldObject && !renderer.drawingWorldObjects && !isReflection && !glowMask) {
+    const options = arguments[0];
+    renderer.queueWorldObject(worldY, () => emitPureAscii3DSprite(options));
+    return;
+  }
+  // Match a narrow monospace character to its actual surface sample spacing.
+  // The previous oversized square cells merged limbs and armour into blobs.
+  cols = Math.round(cols * 1.8);
+  rows = Math.round(rows * 1.18);
+  cellScreenSize = worldSpan / cols * 1.92 * Math.abs(toScreenX(worldX + 1) - toScreenX(worldX));
+  let buffer = sharedBuf;
+  let needsBuild = true;
+  if (cacheKey) {
+    const key = `${cacheKey}_${cols}_${rows}_${worldSpan}_${isReflection}`;
+    let entry = animationBuffers.get(key);
+    if (!entry) {
+      if (animationBuffers.size >= 72) animationBuffers.delete(animationBuffers.keys().next().value);
+      entry = { buffer: new Ascii3DBuffer(cols, rows, worldSpan, worldSpan, isReflection), frame: -1 };
+      animationBuffers.set(key, entry);
+    }
+    buffer = entry.buffer;
+    const frame = Math.floor(elapsed * 30);
+    needsBuild = frame !== entry.frame;
+    entry.frame = frame;
+  }
+  if (needsBuild) {
+    buffer.resize(cols, rows, worldSpan, worldSpan, isReflection);
+    buildModel(buffer);
+  }
+  buffer.flushToAscii({
     renderer,
     toScreenX,
     toScreenY,
@@ -130,6 +159,8 @@ export function buildHeroKnight3D(
     headingYaw = null,
     isMounted = true,
     isMoving = false,
+    moveBlend = null,
+    turnLean = 0,
     gaitPhase = 0,
     gallopBlend = 0,
     slashProgress = 0,
@@ -144,230 +175,322 @@ export function buildHeroKnight3D(
     showRiderBody = true
   }
 ) {
-  let yaw = headingYaw;
-  if (yaw === null || yaw === undefined) {
-    yaw = facing === 'left' ? Math.PI : facing === 'up' ? -Math.PI * 0.5 : facing === 'down' ? Math.PI * 0.5 : 0;
-  }
-  if (yawTurn !== null) yaw = yawTurn;
+  const yaw = yawTurn ?? headingYaw ?? ({ left: Math.PI, up: -Math.PI * .5, down: Math.PI * .5 }[facing] ?? 0);
+  const smooth = t => { t = clamp(t, 0, 1); return t * t * (3 - 2 * t); };
+  const activity = moveBlend === null ? (isMoving ? 1 : 0) : clamp(moveBlend, 0, 1);
+  const gallop = clamp(gallopBlend, 0, 1);
+  const breath = Math.sin(elapsed * 2.4) * .16;
+  const bob = breath * (1 - activity * .7) + activity * (showMountBody
+    ? Math.sin(gaitPhase * 2 - .4) * (.45 + gallop * 1.15)
+    : (Math.cos(gaitPhase * 2) - 1) * .36);
+  const turn = clamp(turnLean, -1, 1) * activity;
+  // Stance travels at a constant ground speed; the lifted return follows a smooth arc.
+  const footCycle = (angle, contact, reach, height) => {
+    const p = ((angle / (Math.PI * 2)) % 1 + 1) % 1;
+    if (p < contact) return { x: lerp(reach, -reach, p / contact) * activity, lift: 0, swing: 0, phase: p / contact };
+    const t = (p - contact) / (1 - contact);
+    const groundVelocity = -2 * reach * (1 - contact) / contact;
+    const x = lerp(-reach, reach, smooth(t)) + (2 * t ** 3 - 3 * t * t + t) * groundVelocity;
+    return { x: x * activity,
+      lift: Math.pow(Math.sin(t * Math.PI), 1.8) * height * activity, swing: Math.sin(t * Math.PI), phase: t };
+  };
+  // C1 continuous poses give the blade a preparation, a cut, an extended follow-through and a relaxed return.
+  const poseAt = (p, keys) => {
+    if (p <= keys[0][0]) return keys[0][1];
+    for (let i = 0; i < keys.length - 1; i++) if (p <= keys[i + 1][0]) {
+      const a = keys[i], b = keys[i + 1], before = keys[Math.max(0, i - 1)], after = keys[Math.min(keys.length - 1, i + 2)];
+      const d = b[0] - a[0], t = (p - a[0]) / d;
+      const ma = i === 0 ? 0 : (b[1] - before[1]) / (b[0] - before[0]);
+      const mb = i + 1 === keys.length - 1 ? 0 : (after[1] - a[1]) / (after[0] - a[0]);
+      return (2 * t ** 3 - 3 * t * t + 1) * a[1] + (t ** 3 - 2 * t * t + t) * ma * d
+        + (-2 * t ** 3 + 3 * t * t) * b[1] + (t ** 3 - t * t) * mb * d;
+    }
+    return keys[keys.length - 1][1];
+  };
+  const horseBody = mountCoat?.body || matRgb(.77, .81, .84, 4);
+  const horseChest = mountCoat?.chest || matRgb(.9, .93, .94, 4);
+  const horseShadow = mountCoat?.shadow || matRgb(.4, .45, .5, 4);
+  const mane = mountCoat?.mane || matRgb(.12, .17, .23, 4);
+  const hoof = matRgb(.11, .14, .19, 2);
+  const leather = matRgb(.22, .13, .1, 1);
+  const gold = matRgb(.81, .67, .39, 2, .015);
+  const mail = !armorMaterial || ['as_forged', 'iron', 'silver'].includes(armorMaterial.id);
+  const plate = matHex(armorMaterial?.hex || '#aebecb', 2, isDashing ? .12 : 0);
+  const links = matHex(armorMaterial?.hex || '#8192a4', mail ? 9 : 2);
+  const trim = matHex(armorMaterial?.trim || '#e3d4ad', 2, armorMaterial?.halo ? .1 : 0);
+  const inset = matRgb(.14, .22, .31, 1);
+  const steel = matRgb(.32, .43, .55, 2);
+  const capeDark = cloakTone?.dark || matRgb(.055, .14, .27, 1);
+  const capeBright = cloakTone?.bright || matRgb(.16, .34, .53, 1);
+  const cloth = cloakTone?.barding || matRgb(.12, .27, .4, 1);
+  const skin = matRgb(.87, .66, .49, 6);
+  const skinLight = matRgb(.98, .79, .6, 6);
+  const hair = matRgb(.19, .115, .075, 4);
+  const eye = matRgb(.08, .19, .22, 2);
+  const blade = getSwordFxMaterial(swordFx);
+  const mounted = isMounted && showMountBody;
 
-  const bob = isMoving
-    ? Math.sin(gaitPhase * 2) * (isMounted ? 1.8 + gallopBlend * 1.4 : 1.3)
-    : Math.sin(elapsed * 2.4) * 0.45;
-
-  const horseBody = mountCoat?.body || matRgb(0.72, 0.78, 0.86, 4);
-  const horseChest = mountCoat?.chest || matRgb(0.80, 0.85, 0.92, 4);
-  const horseShadow = mountCoat?.shadow || matRgb(0.46, 0.54, 0.64, 4);
-  const hoofMat = matRgb(0.28, 0.3, 0.36, 2);
-  const maneMat = mountCoat?.mane || matRgb(0.84, 0.88, 0.95, 4, 0.0);
-  const leatherMat = matRgb(0.46, 0.28, 0.16, 1);
-  const capeDark = cloakTone?.dark || matRgb(0.52, 0.08, 0.14, 1);
-  const capeBright = cloakTone?.bright || matRgb(0.95, 0.2, 0.28, 1, 0.12);
-  const caparison = cloakTone?.barding || matRgb(0.76, 0.14, 0.22, 1);
-  const goldTrim = matRgb(1.0, 0.84, 0.3, 2, 0.28);
-
-  const armorMat = matHex(armorMaterial?.hex || '#a6b6c8', 2, isDashing ? 0.38 : 0.08);
-  const darkSteel = matRgb(0.38, 0.45, 0.56, 2);
-  const trimMat = matHex(armorMaterial?.trim || '#f8fafc', 2, armorMaterial?.halo ? 0.34 : 0.16);
-  const visorGlow = armorMaterial?.halo
-    ? (armorMaterial.id === 'emberstone' || armorMaterial.id === 'blooderon'
-      ? matRgb(1.0, 0.52, 0.16, 2, 0.92)
-      : matRgb(0.48, 0.9, 1.0, 2, 0.92))
-    : matRgb(0.9, 0.96, 1.0, 2, 0.72);
-  const bladeMats = getSwordFxMaterial(swordFx);
-
-  // 1. SCULPTED WARHORSE (Thick, Continuous Muscle & Barding so limbs never fragment into sticks!)
+  // A tall saddle horse: long clean legs, tucked belly and an elevated, arched neck.
+  // The sparse tack follows the anatomy instead of concealing it under a skirt.
   if (showMountBody) {
-    const hz = 16.5 + bob;
-
+    const hz = 26.2 + bob;
+    const headBob = Math.sin(gaitPhase * 2 - 1) * activity * (.55 + gallop * .8) + breath * .7;
     const legs = [
-      { lx: -11.4, ly: -5.0, phase: 0, isBack: true },
-      { lx: -11.4, ly: 5.0, phase: Math.PI, isBack: true },
-      { lx: 11.2, ly: -4.6, phase: Math.PI, isBack: false },
-      { lx: 11.2, ly: 4.6, phase: 0, isBack: false }
+      { x: -13, y: -4.4, walk: 0, trot: 0, gallop: 0, rear: true },
+      { x: -13, y: 4.4, walk: Math.PI, trot: Math.PI, gallop: Math.PI * .3, rear: true },
+      { x: 11.8, y: -4.1, walk: Math.PI * .5, trot: Math.PI, gallop: Math.PI * 1.05, rear: false },
+      { x: 11.8, y: 4.1, walk: Math.PI * 1.5, trot: Math.PI * 2, gallop: Math.PI * 1.35, rear: false }
     ];
-    for (const lg of legs) {
-      const p = gaitPhase + lg.phase * (1 - gallopBlend * 0.68);
-      const stride = isMoving ? Math.sin(p) * (6.4 + gallopBlend * 5.2) : 0;
-      const lift = isMoving ? Math.max(0, Math.cos(p)) * (4.2 + gallopBlend * 3.8) : 0;
-      const hipX = lg.lx;
-      const hipY = lg.ly;
-      const hipZ = hz - 0.8;
-      const upperX = hipX + stride * 0.38 + (lg.isBack ? -2.0 : 1.8);
-      const upperZ = 10.6 + lift * 0.55;
-      const kneeX = hipX + stride * 0.72 + (lg.isBack ? 0.6 : 1.0);
-      const kneeZ = 5.5 + lift * 0.8;
-      const hoofX = hipX + stride;
-      const hoofZ = lift;
-
-      addBoneRot(buf, hipX, hipY, hipZ, upperX, hipY, upperZ, 3.6, 2.7, horseBody, yaw);
-      addBoneRot(buf, upperX, hipY, upperZ, kneeX, hipY, kneeZ, 2.6, 2.1, horseChest, yaw);
-      addBoneRot(buf, kneeX, hipY, kneeZ, hoofX, hipY, hoofZ + 1.1, 2.1, 1.75, horseChest, yaw);
-      addEllipRot(buf, hoofX + 0.5, hipY, hoofZ + 0.85, 2.3, 2.0, 1.3, hoofMat, yaw);
+    for (const leg of legs) {
+      const trot = smooth(gallop / .45), fast = smooth((gallop - .4) / .6);
+      const offset = lerp(lerp(leg.walk, leg.trot, trot), leg.gallop, fast);
+      const f = footCycle(gaitPhase + offset, lerp(.69, .37, gallop), 4.4 + gallop * 7, 4.3 + gallop * 4);
+      const kneeX = leg.x + f.x * .38 + (leg.rear ? 1.7 : -.8) + (leg.rear ? 1 : -1) * f.lift * .38;
+      const kneeZ = (leg.rear ? 15 : 13) + f.lift * .5;
+      const fetlockX = leg.x + f.x * .83 + (leg.rear ? -1.5 : -.2) - (leg.rear ? 1 : -1) * f.lift * .24;
+      const fetlockZ = 4.4 + f.lift;
+      const footX = leg.x + f.x + (leg.rear ? 1.9 : .8);
+      const sideSway = turn * (hz - kneeZ) * .045;
+      addBoneRot(buf, leg.x, leg.y + turn * .7, hz + .2, kneeX, leg.y + sideSway, kneeZ, leg.rear ? 2.8 : 2.35, 1.45, horseBody, yaw);
+      addEllipRot(buf, kneeX, leg.y + sideSway, kneeZ, 1.6, 1.55, 1.85, horseChest, yaw);
+      addBoneRot(buf, kneeX, leg.y + sideSway, kneeZ, fetlockX, leg.y, fetlockZ, 1.35, .9, horseShadow, yaw);
+      addBoneRot(buf, fetlockX, leg.y, fetlockZ, footX, leg.y, 1.6 + f.lift, .95, .8, horseChest, yaw);
+      addEllipRot(buf, footX + .5, leg.y, 1.05 + f.lift, 1.8, 1.25, 1.05, hoof, yaw);
+      addBoneRot(buf, footX - .5, leg.y - .85, .65 + f.lift, footX + 1.4, leg.y - .85, .65 + f.lift, .22, .22, trim, yaw);
     }
-
-    // Lush Billowing Flowing Horse Tail
-    const tailWag = Math.sin(elapsed * (isMoving ? 10.5 : 3.2)) * (isMoving ? 3.8 : 1.6);
-    addBoneRot(buf, -17.2, 0, hz + 1.8, -23.8, tailWag * 0.45, hz - 2.6, 3.3, 2.5, horseShadow, yaw, 0, 0, 0, 0.35);
-    addBoneRot(buf, -23.8, tailWag * 0.45, hz - 2.6, -30.5 - gallopBlend * 5, tailWag, 5.2, 2.7, 1.25, maneMat, yaw, 0, 0, 0, 0.42);
-    addBoneRot(buf, -23.2, tailWag * 0.35, hz - 3.8, -28.5 - gallopBlend * 4, tailWag * 1.25, 3.8, 2.2, 1.0, horseBody, yaw, 0, 0, 0, 0.42);
-
-    // Sculpted Hindquarters, Barrel Ribcage & Muscular Chest
-    addEllipRot(buf, -10.2, 0, hz + 0.3, 9.2, 7.2, 7.2, horseBody, yaw);
-    addEllipRot(buf, 1.2, 0, hz - 0.1, 11.0, 7.4, 7.2, horseBody, yaw);
-    addEllipRot(buf, 11.4, 0, hz + 1.0, 7.8, 6.6, 6.6, horseChest, yaw);
-    addEllipRot(buf, 12.8, -2.8, hz - 0.3, 4.4, 3.8, 4.6, horseChest, yaw);
-    addEllipRot(buf, 12.8, 2.8, hz - 0.3, 4.4, 3.8, 4.6, horseChest, yaw);
-    addBoxRot(buf, 14.2, 0, hz + 0.4, 1.8, 6.6, 1.6, goldTrim, yaw);
-    addBoxRot(buf, 3.4, 0, hz - 0.3, 1.6, 7.5, 6.2, leatherMat, yaw);
-
-    // Rich Crimson/Gold Barding Caparison Skirt, Studded Breast Straps & High Saddle
-    addBoxRot(buf, -2.8, 0, hz + 2.4, 12.2, 7.5, 4.4, caparison, yaw);
-    addBoxRot(buf, -2.8, 0, hz - 0.9, 12.4, 7.7, 1.35, goldTrim, yaw);
-    addBoxRot(buf,  9.2, 0, hz + 1.8, 1.5, 7.2, 1.4, goldTrim, yaw);
-    addBoxRot(buf, -12.8, 0, hz + 1.5, 1.4, 7.0, 1.3, goldTrim, yaw);
-    addBoxRot(buf, -4.8, 0, hz + 6.8, 2.3, 5.2, 2.1, leatherMat, yaw);
-    addBoxRot(buf, 2.8, 0, hz + 6.7, 2.0, 4.9, 1.9, armorMat, yaw);
-
-    // Thick Arched Muscular Neck, Armored Chanfron & Jaw
-    const headBob = Math.sin(gaitPhase * 2 - 0.5) * (isMoving ? 1.5 : 0.4);
-    addBoneRot(buf, 11.2, 0, hz + 2.0, 17.8, 0, hz + 12.2 + headBob, 5.6, 4.1, horseChest, yaw);
-    addEllipRot(buf, 17.2, 0, hz + 12.6 + headBob, 4.8, 3.4, 3.9, horseChest, yaw);
-    addBoneRot(buf, 17.6, 0, hz + 12.4 + headBob, 25.4, 0, hz + 7.6 + headBob, 3.9, 2.3, horseChest, yaw);
-    addBoxRot(buf, 20.8, 0, hz + 11.2 + headBob, 4.2, 2.0, 1.4, trimMat, yaw, 0, 0, 0, 0);
-    addBoxRot(buf, 19.0, -2.6, hz + 12.6 + headBob, 1.1, 0.9, 0.9, matRgb(0.25, 0.35, 0.55, 2, 0.35), yaw);
-    addBoxRot(buf, 19.0, 2.6, hz + 12.6 + headBob, 1.1, 0.9, 0.9, matRgb(0.25, 0.35, 0.55, 2, 0.35), yaw);
-
-    // Pointed Ears + Golden Bridle & Continuous Flowing Mane Ridge
-    addBoneRot(buf, 15.8, -2.3, hz + 15.2 + headBob, 15.2, -3.0, hz + 19.4 + headBob, 1.4, 0.65, maneMat, yaw);
-    addBoneRot(buf, 15.8, 2.3, hz + 15.2 + headBob, 15.2, 3.0, hz + 19.4 + headBob, 1.4, 0.65, maneMat, yaw);
-    addEllipRot(buf, 23.2, 0, hz + 8.2 + headBob, 1.6, 2.4, 1.5, goldTrim, yaw);
-    addBoneRot(buf, 22.8, -2.2, hz + 8.2 + headBob, 4.2, -6.5, hz + 14.8, 0.85, 0.85, leatherMat, yaw);
-    addBoneRot(buf, 22.8, 2.2, hz + 8.2 + headBob, 4.2, 5.2, hz + 14.8, 0.85, 0.85, leatherMat, yaw);
-
-    for (let m = 0; m < 8; m++) {
-      const mt = m / 7;
-      const mx = lerp(11.4, 17.8, mt);
-      const mz = hz + lerp(4.2, 14.2, mt) + headBob * mt;
-      addEllipRot(buf, mx - 2.1, Math.sin(elapsed * 8.5 + m * 0.9) * (0.9 + gallopBlend * 0.8), mz + 1.5, 2.7, 2.1, 2.9, maneMat, yaw, 0, 0, 0, 0.38);
+    addEllipRot(buf, -12, 0, hz + .3, 7.6, 5.2, 5.9, horseBody, yaw);
+    addEllipRot(buf, -1.5, 0, hz + .2, 13.5, 5.45, 5.6, horseBody, yaw);
+    addEllipRot(buf, 11.8, 0, hz + 1.2, 6, 5.15, 6.7, horseChest, yaw);
+    for (const side of [-1, 1]) {
+      addBoneRot(buf, -13.2, side * 3.9, hz + 3, -10.5, side * 4.7, hz - 2.8, 2, 1.65, horseChest, yaw);
+      addBoneRot(buf, 10.2, side * 3.9, hz + 4.6, 12.2, side * 4.3, hz - 2.2, 1.9, 1.35, horseBody, yaw);
+      addBoneRot(buf, -8, side * 5.1, hz + 1.6, 4.5, side * 5.15, hz + 1.9, .4, .4, horseChest, yaw);
+      // A short saddlecloth and a visible stirrup leave the belly and knees clear.
+      addTriRot(buf, -7.8, side * 4.7, hz + 5.1, 3.7, side * 4.7, hz + 5.1, -6.7, side * 6.1, hz - .8, cloth, yaw);
+      addTriRot(buf, 3.7, side * 4.7, hz + 5.1, -6.7, side * 6.1, hz - .8, 3, side * 5.8, hz - 1.1, cloth, yaw);
+      addBoneRot(buf, -6.7, side * 6.15, hz - .8, 3, side * 5.85, hz - 1.1, .28, .28, gold, yaw);
+      addBoneRot(buf, 7.2, side * 4.7, hz + 3.7, 11.4, side * 4.2, hz - 2.3, .46, .46, leather, yaw);
+      addBoneRot(buf, .3, side * 4.4, hz + 6.2, 1.2, side * 6.75, hz - 6.5, .35, .35, leather, yaw);
+      addBoxRot(buf, 1.3, side * 6.75, hz - 6.7, 1.4, .4, .3, steel, yaw);
     }
+    addBoxRot(buf, -2.6, 0, hz + 5.2, 5.1, 4.3, .8, leather, yaw);
+    addBoxRot(buf, -6.7, 0, hz + 6.1, .8, 4.15, 1.7, leather, yaw);
+    addBoxRot(buf, 2, 0, hz + 5.7, .8, 3.6, 1.2, leather, yaw);
+    addBoneRot(buf, -1.4, -5.4, hz + .8, -1.4, -3.6, hz - 4.9, .65, .65, leather, yaw);
+    addBoneRot(buf, -1.4, -3.6, hz - 4.9, -1.4, 3.6, hz - 4.9, .65, .65, leather, yaw);
+    addBoneRot(buf, -1.4, 3.6, hz - 4.9, -1.4, 5.4, hz + .8, .65, .65, leather, yaw);
+
+    // Three tapered neck segments describe a proud stallion crest, not a thick cone.
+    addBoneRot(buf, 11, 0, hz + 3, 14.4, 0, hz + 12.3 + headBob, 4.65, 3.7, horseChest, yaw);
+    addBoneRot(buf, 14.4, 0, hz + 12.3 + headBob, 18.1, 0, hz + 20.2 + headBob, 3.7, 2.55, horseChest, yaw);
+    addEllipRot(buf, 18.7, 0, hz + 20.1 + headBob, 3.4, 2.35, 3.4, horseBody, yaw);
+    addBoneRot(buf, 19.4, 0, hz + 20.6 + headBob, 25.2, 0, hz + 13.9 + headBob, 2.5, 1.7, horseChest, yaw);
+    addEllipRot(buf, 25.4, 0, hz + 13.5 + headBob, 2, 2.05, 1.7, horseShadow, yaw);
+    // Forehead blaze, nostrils, dark eyes and two pointed ears.
+    addBoneRot(buf, 21.2, 0, hz + 20.3 + headBob, 24.5, 0, hz + 15.2 + headBob, .48, .3, trim, yaw);
+    for (const side of [-1, 1]) {
+      addEllipRot(buf, 20.15, side * 2.12, hz + 20.4 + headBob, .72, .37, .6, mane, yaw);
+      addEllipRot(buf, 20.4, side * 2.3, hz + 20.65 + headBob, .25, .16, .22, trim, yaw);
+      addEllipRot(buf, 26.1, side * 1.55, hz + 13.8 + headBob, .55, .35, .45, mane, yaw);
+      addBoneRot(buf, 17.2, side * 1.7, hz + 22.2 + headBob, 16.1, side * 2.2, hz + 27 + headBob, .93, .15, horseBody, yaw);
+      addTriRot(buf, 17.3, side * 1.9, hz + 22.7 + headBob, 16.15, side * 2.2, hz + 26.3 + headBob, 15.9, side * 2.0, hz + 23.5 + headBob, mane, yaw);
+      addBoneRot(buf, 17.4, side * 2.5, hz + 22 + headBob, 22.5, side * 2.1, hz + 16.4 + headBob, .33, .33, leather, yaw);
+      addBoneRot(buf, 23.9, side * 1.9, hz + 15 + headBob, 25.4, side * 1.9, hz + 13.2 + headBob, .45, .45, leather, yaw);
+      addEllipRot(buf, 24.5, side * 2.1, hz + 13.8 + headBob, .5, .3, .6, gold, yaw);
+      const handHeight = mounted ? 44.5 + bob : hz + 7;
+      addBoneRot(buf, 24.6, side * 2.1, hz + 13.8 + headBob, 4.6, side * 5, handHeight, .24, .24, leather, yaw);
+    }
+    // Thin flowing mane ribbons preserve the arch and keep the face unobscured.
+    for (let i = 0; i < 9; i++) {
+      const t = i / 8;
+      const x = lerp(10.1, 16.5, t);
+      const z = hz + lerp(5.8, 22.4, t) + headBob * t;
+      const flow = Math.sin(elapsed * 3 + gaitPhase * .7 - i * .6) * (.3 + activity);
+      addBoneRot(buf, x, -.35, z, x - 3.6 - gallop * 2, -1.4 + flow, z - 3.8, .9, .2, mane, yaw);
+    }
+    const tailSway = Math.sin(elapsed * 2.6 + gaitPhase * .65 - .8) * (1 + activity * 1.8) - turn * 2;
+    addBoneRot(buf, -18.4, 0, hz + 2.2, -24.2, tailSway * .4, hz - 1.8, 1.6, 1.8, mane, yaw);
+    addBoneRot(buf, -24.2, tailSway * .4, hz - 1.8, -31 - gallop * 2, tailSway, 8 + gallop * 6, 1.8, .28, mane, yaw);
+    addBoneRot(buf, -24, tailSway * .5 - .7, hz - 2.2, -29.5 - gallop * 2, tailSway - 1.2, 6 + gallop * 6, 1.15, .2, horseShadow, yaw);
   }
 
-  // 2. HEROIC GOTHIC KNIGHT (Thick Articulated Armor, Rich Cape, Crisp Shield & Gleaming Greatsword)
   if (showRiderBody) {
-    const baseZ = isMounted && showMountBody ? 19.8 + bob : bob;
-    const footStride = !isMounted && isMoving ? Math.sin(gaitPhase) * 6.0 : 0;
-    const footLiftL = !isMounted && isMoving ? Math.max(0, Math.cos(gaitPhase)) * 3.2 : 0;
-    const footLiftR = !isMounted && isMoving ? Math.max(0, -Math.cos(gaitPhase)) * 3.2 : 0;
-
-    if (isMounted && showMountBody) {
-      addBoneRot(buf, 0.4, -6.0, baseZ + 2.8, 2.5, -7.6, baseZ - 2.0, 2.9, 2.3, armorMat, yaw);
-      addEllipRot(buf, 2.7, -7.8, baseZ - 2.0, 2.2, 2.1, 2.1, trimMat, yaw);
-      addBoneRot(buf, 2.5, -7.6, baseZ - 2.0, 2.1, -7.8, baseZ - 7.0, 2.3, 1.9, darkSteel, yaw);
-      addEllipRot(buf, 3.4, -7.8, baseZ - 7.3, 2.4, 1.8, 1.3, goldTrim, yaw);
-
-      addBoneRot(buf, 0.4, 6.0, baseZ + 2.8, 2.5, 7.6, baseZ - 2.0, 2.9, 2.3, armorMat, yaw);
-      addEllipRot(buf, 2.7, 7.8, baseZ - 2.0, 2.2, 2.1, 2.1, trimMat, yaw);
-      addBoneRot(buf, 2.5, 7.6, baseZ - 2.0, 2.1, 7.8, baseZ - 7.0, 2.3, 1.9, darkSteel, yaw);
-      addEllipRot(buf, 3.4, 7.8, baseZ - 7.3, 2.4, 1.8, 1.3, goldTrim, yaw);
-    } else {
-      const kxL = footStride * 0.55;
-      const kxR = -footStride * 0.55;
-      addBoneRot(buf, -0.4, -3.5, baseZ + 11.0, kxL, -3.7, baseZ + 5.8 + footLiftL * 0.6, 3.0, 2.4, armorMat, yaw);
-      addEllipRot(buf, kxL + 0.6, -3.7, baseZ + 5.8 + footLiftL * 0.6, 2.2, 2.1, 2.1, trimMat, yaw);
-      addBoneRot(buf, kxL, -3.7, baseZ + 5.8 + footLiftL * 0.6, footStride, -3.7, footLiftL + 1.0, 2.4, 1.95, darkSteel, yaw);
-      addEllipRot(buf, footStride + 1.2, -3.7, footLiftL + 0.85, 2.5, 1.8, 1.2, armorMat, yaw);
-
-      addBoneRot(buf, -0.4, 3.5, baseZ + 11.0, kxR, 3.7, baseZ + 5.8 + footLiftR * 0.6, 3.0, 2.4, armorMat, yaw);
-      addEllipRot(buf, kxR + 0.6, 3.7, baseZ + 5.8 + footLiftR * 0.6, 2.2, 2.1, 2.1, trimMat, yaw);
-      addBoneRot(buf, kxR, 3.7, baseZ + 5.8 + footLiftR * 0.6, -footStride, 3.7, footLiftR + 1.0, 2.4, 1.95, darkSteel, yaw);
-      addEllipRot(buf, -footStride + 1.2, 3.7, footLiftR + 0.85, 2.5, 1.8, 1.2, armorMat, yaw);
+    // Raised standing hips keep long legs and relaxed knees; mounted hips stay on the saddle.
+    const pelvis = (mounted ? 34.2 : 20.2) + bob;
+    const waist = pelvis + 2.7;
+    const shoulder = pelvis + 13.1;
+    const head = pelvis + 18.3;
+    const walking = !mounted;
+    for (const side of [-1, 1]) {
+      const f = footCycle(gaitPhase + (side < 0 ? 0 : Math.PI), .63, 4.8, 4);
+      const step = walking ? f.x : Math.sin(gaitPhase * 2 - .5) * activity * .3;
+      const lift = walking ? f.lift : 0;
+      const hipY = side * (mounted ? 5.1 : 2.65);
+      const dx = step + .7, dz = 2 + lift - pelvis;
+      const distance = Math.max(.01, Math.hypot(dx, dz));
+      const along = clamp(distance / 2, 0, 9.2);
+      const bend = Math.sqrt(Math.max(0, 9.2 ** 2 - along ** 2));
+      const kneeX = mounted ? 3.2 + step : -.7 + dx * .5 - dz / distance * bend;
+      const kneeY = side * (mounted ? 6.9 : 2.9);
+      const kneeZ = mounted ? pelvis - 6 + Math.sin(gaitPhase * 2 - .5) * activity * .22 : pelvis + dz * .5 + dx / distance * bend;
+      const ankleX = mounted ? .9 : step;
+      const ankleY = side * (mounted ? 7.15 : 3);
+      const ankleZ = mounted ? pelvis - 14.2 : 2 + lift;
+      addBoneRot(buf, -.7, hipY, pelvis, kneeX, kneeY, kneeZ, 2.25, 1.8, links, yaw);
+      addBoneRot(buf, -.3, hipY, pelvis - 1, kneeX + .3, kneeY, kneeZ + 1.3, 1.85, 1.5, plate, yaw);
+      addEllipRot(buf, kneeX + .55, kneeY, kneeZ, 1.85, 1.7, 1.85, trim, yaw);
+      addBoneRot(buf, kneeX, kneeY, kneeZ - 1, ankleX, ankleY, ankleZ, 1.65, 1.15, steel, yaw);
+      addBoneRot(buf, kneeX + .6, kneeY, kneeZ - .9, ankleX + .6, ankleY, ankleZ + .7, .6, .45, plate, yaw);
+      addEllipRot(buf, ankleX + 1, ankleY, ankleZ - .8, 2.2, 1.28, .95, plate, yaw);
     }
 
-    // Thick Volumetric Layered Royal Cloak behind shoulders (no razor-thin tri dropouts!)
-    const flutter = Math.sin(elapsed * (isMoving ? 9.5 : 3.2)) * (isMoving ? 3.2 : 1.5);
-    addTriRot(buf, -2.5, -5.8, baseZ + 18.8, -2.5, 0.4, baseZ + 18.8, -17.5, -4.6 + flutter * 0.6, baseZ + (isMounted ? -1.8 : 2.5), capeDark, yaw);
-    addTriRot(buf, -2.5, -0.4, baseZ + 18.8, -2.5, 5.8, baseZ + 18.8, -17.5, 4.6 + flutter * 0.7, baseZ + (isMounted ? -1.6 : 2.8), capeDark, yaw);
-    addBoneRot(buf, -3.0, 0, baseZ + 18.2, -13.5, flutter * 0.45, baseZ + (isMounted ? 3.0 : 5.5), 5.6, 4.6, capeBright, yaw);
-    addBoneRot(buf, -4.2, -2.6, baseZ + 17.5, -14.8, -3.4 + flutter * 0.55, baseZ + (isMounted ? 1.5 : 4.2), 3.4, 2.8, capeDark, yaw);
-    addBoneRot(buf, -4.2, 2.6, baseZ + 17.5, -14.8, 3.4 + flutter * 0.55, baseZ + (isMounted ? 1.5 : 4.2), 3.4, 2.8, capeDark, yaw);
+    // Torso weight rolls over the planted leg and leans into travel/turns.
+    // Apply the shear only above the hips, keeping the planted feet stationary.
+    const attackTwist = poseAt(clamp(slashProgress, 0, 1), [[0, 0], [.2, -.14], [.57, .18], [.76, .11], [1, 0]]);
+    const torsoYaw = yaw + Math.sin(gaitPhase) * activity * .055 + attackTwist;
+    const forwardLean = activity * (mounted ? .018 + gallop * .025 : .035);
+    const sideLean = turn * .055 + Math.sin(gaitPhase) * activity * .014;
+    const cYaw = Math.cos(yaw), sYaw = Math.sin(yaw);
+    const shifted = (x, y, z) => {
+      const height = z - pelvis;
+      return [x + height * (cYaw * forwardLean - sYaw * sideLean),
+        y + height * (sYaw * forwardLean + cYaw * sideLean), z];
+    };
+    const torsoBuf = {
+      addEllipsoid(x, y, z, ...rest) { buf.addEllipsoid(...shifted(x, y, z), ...rest); },
+      addBox(x, y, z, ...rest) { buf.addBox(...shifted(x, y, z), ...rest); },
+      addCapsule(ax, ay, az, bx, by, bz, ...rest) { buf.addCapsule(...shifted(ax, ay, az), ...shifted(bx, by, bz), ...rest); },
+      addTri(ax, ay, az, bx, by, bz, cx, cy, cz, ...rest) { buf.addTri(...shifted(ax, ay, az), ...shifted(bx, by, bz), ...shifted(cx, cy, cz), ...rest); }
+    };
 
-    // Sculpted Gothic Cuirass, Heraldic Crest, Gorget Collar, Ornate Waist Belt & Spiked Pauldrons
-    addEllipRot(buf, 0, 0, baseZ + 14.2, 5.4, 6.6, 7.2, armorMat, yaw);
-    addBoxRot(buf, 2.8, 0, baseZ + 15.0, 2.9, 4.4, 4.0, trimMat, yaw);
-    addBoxRot(buf, 4.4, 0, baseZ + 15.2, 1.1, 1.15, 3.8, goldTrim, yaw);
-    addBoxRot(buf, 4.4, 0, baseZ + 15.6, 1.1, 3.2, 1.0, goldTrim, yaw);
-    addEllipRot(buf, 4.6, 0, baseZ + 15.6, 1.2, 1.2, 1.2, visorGlow, yaw);
-    addBoxRot(buf, 0.2, 0, baseZ + 9.4, 5.2, 6.4, 1.6, leatherMat, yaw);
-    addBoxRot(buf, 4.9, 0, baseZ + 9.4, 1.0, 1.8, 1.8, goldTrim, yaw);
-    addBoxRot(buf, 0.2, -5.2, baseZ + 7.2, 3.4, 1.9, 3.0, darkSteel, yaw, 0, 0, 0, 0.15);
-    addBoxRot(buf, 0.2, 5.2, baseZ + 7.2, 3.4, 1.9, 3.0, darkSteel, yaw, 0, 0, 0, -0.15);
-    addEllipRot(buf, 0.4, 0, baseZ + 19.6, 3.8, 4.1, 2.2, darkSteel, yaw);
-    addBoneRot(buf, -14.2, -4.6 + flutter * 0.55, baseZ + (isMounted ? 1.5 : 4.2), -14.2, 4.6 + flutter * 0.55, baseZ + (isMounted ? 1.5 : 4.2), 1.45, 1.45, goldTrim, yaw);
+    // Thin folded cloth falls behind the body; no inflated cape capsules.
+    const flutter = Math.sin(elapsed * 2.8 + gaitPhase * .8 - .7) * (.65 + activity * 1.75) - turn * 1.2;
+    const capeBottom = mounted ? pelvis - 7 : 5.2;
+    const capeBack = mounted ? -13.2 - gallop * activity * 3 : -9.6 - activity * 2;
+    for (const side of [-1, 1]) {
+      addTriRot(torsoBuf, -2.6, side * 4.7, shoulder + .4, -3, 0, shoulder + .9, capeBack, side * 4.4 + flutter, capeBottom, capeDark, torsoYaw);
+      addTriRot(torsoBuf, -3, 0, shoulder + .9, capeBack, side * 4.4 + flutter, capeBottom, capeBack - .65, flutter * .5, capeBottom + .5, capeBright, torsoYaw);
+      addTriRot(torsoBuf, -3.1, side * 3.4, shoulder - .1, capeBack - .7, side * 3.2 + flutter * .75, capeBottom + .6, capeBack - .4, side * 4.4 + flutter, capeBottom, capeBright, torsoYaw);
+      addBoneRot(torsoBuf, -2.8, side * 4.7, shoulder + .4, capeBack, side * 4.4 + flutter, capeBottom, .19, .19, gold, torsoYaw);
+    }
 
-    addEllipRot(buf, 0.4, -7.4, baseZ + 18.2, 4.2, 4.2, 3.9, trimMat, yaw);
-    addEllipRot(buf, 0.4, -8.2, baseZ + 16.0, 3.4, 3.4, 2.7, goldTrim, yaw);
-    addBoneRot(buf, 0.4, -8.6, baseZ + 19.6, -1.2, -10.8, baseZ + 22.8, 1.3, 0.4, goldTrim, yaw);
-    addEllipRot(buf, 0.4, 7.4, baseZ + 18.2, 4.2, 4.2, 3.9, trimMat, yaw);
-    addEllipRot(buf, 0.4, 8.2, baseZ + 16.0, 3.4, 3.4, 2.7, goldTrim, yaw);
-    addBoneRot(buf, 0.4, 8.6, baseZ + 19.6, -1.2, 10.8, baseZ + 22.8, 1.3, 0.4, goldTrim, yaw);
+    // Tapered cuirass: broad upper chest, visibly narrow waist and independent tassets.
+    addBoxRot(torsoBuf, -.25, 0, waist + 3.8, 2.35, 3.35, 4.1, inset, torsoYaw);
+    addEllipRot(torsoBuf, .4, 0, shoulder - 3.6, 3.2, 5.4, 4.7, plate, torsoYaw);
+    addTriRot(torsoBuf, 3.7, -5.15, shoulder - 1.2, 3.7, 5.15, shoulder - 1.2, 3.05, 0, waist - .1, plate, torsoYaw);
+    for (const side of [-1, 1]) {
+      addTriRot(torsoBuf, 3.05, 0, waist, 3.7, side * 5.15, shoulder - 1.2, 1, side * 3.2, waist, steel, torsoYaw);
+      addBoneRot(torsoBuf, 3.8, side * 4.1, shoulder - 1.6, 3.2, side * 1.3, waist + .6, .22, .22, trim, torsoYaw);
+      addBoxRot(torsoBuf, -.5, side * 3.5, pelvis - .7, 2.15, 1.2, 2.25, plate, torsoYaw, 0, 0, 0, side * .12);
+      addEllipRot(torsoBuf, -.2, side * 6.25, shoulder - .7, 2.55, 2.25, 1.95, plate, torsoYaw);
+      addBoneRot(torsoBuf, .9, side * 7.25, shoulder -.3, -.8, side * 7.25, shoulder -.3, .3, .3, trim, torsoYaw);
+      addEllipRot(torsoBuf, -.9, side * 4.55, shoulder + .1, .45, .45, .45, gold, torsoYaw);
+    }
+    addBoxRot(torsoBuf, .2, 0, waist - .25, 2.9, 3.72, .7, leather, torsoYaw);
+    addBoxRot(torsoBuf, 3.25, 0, waist - .25, .4, .8, .75, gold, torsoYaw);
+    addBoneRot(torsoBuf, 3.9, 0, waist + 1.8, 3.9, 0, shoulder - 1.9, .25, .25, trim, torsoYaw);
+    addTriRot(torsoBuf, 3.95, -1.2, shoulder - 3.8, 3.95, 1.2, shoulder - 3.8, 3.95, 0, shoulder - 5.9, gold, torsoYaw);
+    addEllipRot(torsoBuf, 0, 0, shoulder + .8, 2.1, 2.5, 1.1, steel, torsoYaw);
+    addBoneRot(torsoBuf, 0, 0, shoulder + .9, .2, 0, head - 2.6, 1.5, 1.5, skin, torsoYaw);
 
-    // Sallet Great-Helm + Crown Spikes + Visor Grille + Flowing Plume
-    addEllipRot(buf, 0.6, 0, baseZ + 23.8, 5.0, 4.5, 5.2, armorMat, yaw);
-    addBoxRot(buf, 3.2, 0, baseZ + 21.8, 2.4, 3.4, 1.7, darkSteel, yaw);
-    addBoxRot(buf, 3.6, 0, baseZ + 25.0, 2.6, 3.8, 1.1, trimMat, yaw);
-    addBoxRot(buf, 5.0, 0, baseZ + 23.6, 1.2, 3.0, 1.05, visorGlow, yaw);
-    addBoxRot(buf, 0.1, 0, baseZ + 28.2, 4.4, 1.3, 1.8, goldTrim, yaw);
-    addBoneRot(buf, 1.6, -2.0, baseZ + 27.6, 2.0, -2.6, baseZ + 30.8, 0.9, 0.35, goldTrim, yaw);
-    addBoneRot(buf, 1.6, 2.0, baseZ + 27.6, 2.0, 2.6, baseZ + 30.8, 0.9, 0.35, goldTrim, yaw);
-    const plumeWag = Math.sin(elapsed * (isMoving ? 11 : 4)) * 1.6;
-    addBoneRot(buf, -1.8, 0, baseZ + 28.4, -10.6, plumeWag, baseZ + 25.0, 2.4, 1.1, capeBright, yaw);
+    // Open sallet, swept hair and a small, angular human face with a clear jaw and brow.
+    addEllipRot(torsoBuf, -.2, 0, head + .4, 2.8, 2.6, 3.65, hair, torsoYaw);
+    addEllipRot(torsoBuf, 1.05, 0, head, 2.1, 2.28, 3.1, skin, torsoYaw);
+    addBoxRot(torsoBuf, 1.5, 0, head - 1.8, 1.5, 1.8, .8, skinLight, torsoYaw);
+    addBoneRot(torsoBuf, 3.0, 0, head + .9, 3.75, 0, head -.1, .5, .26, skinLight, torsoYaw);
+    for (const side of [-1, 1]) {
+      addEllipRot(torsoBuf, 2.75, side * 1.32, head + .65, .5, .45, .25, eye, torsoYaw);
+      addBoneRot(torsoBuf, 2.6, side * .6, head + 1.35, 2.6, side * 1.95, head + 1.15, .2, .2, hair, torsoYaw);
+      addBoneRot(torsoBuf, -.4, side * 2.4, head + 2.8, .2, side * 2.8, head - .8, .55, .35, plate, torsoYaw);
+      addTriRot(torsoBuf, -.3, side * 2.55, head - .2, .9, side * 2.4, head - 1.3, -.6, side * 2.7, head - 2.1, steel, torsoYaw);
+    }
+    addEllipRot(torsoBuf, -.75, 0, head + 2.4, 2.55, 2.75, 1.5, plate, torsoYaw);
+    addBoneRot(torsoBuf, 1.65, -2.35, head + 2.35, 1.65, 2.35, head + 2.35, .27, .27, trim, torsoYaw);
+    addBoneRot(torsoBuf, -1.4, 0, head + 3.5, -4.6, 0, head + 3, .65, .35, capeBright, torsoYaw);
+    addBoneRot(torsoBuf, -1.5, .2, head + 1.5, -3.1, Math.sin(elapsed * 4) * .55, head - 1, .85, .25, hair, torsoYaw);
 
-    // Shield Arm & Bold Heraldic Kite Shield with Center Boss
-    const armSw = !isMounted && isMoving ? Math.cos(gaitPhase) * 3.5 : 0;
-    addBoneRot(buf, 0.6, -7.0, baseZ + 16.8, 2.6 + armSw * 0.25, -8.4, baseZ + 14.0, 2.5, 2.1, darkSteel, yaw);
-    addBoneRot(buf, 2.6 + armSw * 0.25, -8.4, baseZ + 14.0, 4.2 + armSw * 0.45, -8.8, baseZ + 11.4, 2.3, 2.0, armorMat, yaw);
-    addBoxRot(buf, 5.4 + armSw * 0.45, -9.4, baseZ + 12.2, 1.6, 6.2, 7.2, darkSteel, yaw, 0, 0, 0, 0.24);
-    addBoxRot(buf, 5.8 + armSw * 0.45, -9.6, baseZ + 12.2, 1.3, 5.4, 6.2, trimMat, yaw, 0, 0, 0, 0.24);
-    addBoxRot(buf, 6.2 + armSw * 0.45, -9.8, baseZ + 12.2, 1.1, 1.2, 5.4, goldTrim, yaw, 0, 0, 0, 0.24);
-    addBoxRot(buf, 6.2 + armSw * 0.45, -9.8, baseZ + 12.2, 1.1, 4.4, 1.2, goldTrim, yaw, 0, 0, 0, 0.24);
-    addEllipRot(buf, 6.6 + armSw * 0.45, -9.9, baseZ + 12.2, 1.1, 1.3, 1.3, visorGlow, yaw);
+    // An open left elbow and a slender kite shield do not cover the torso's waistline.
+    const armSwing = walking ? -Math.sin(gaitPhase) * activity * 2.8 : Math.sin(gaitPhase * 2 - .7) * activity * .35;
+    addBoneRot(torsoBuf, 0, -5.9, shoulder - 1.2, 1.6 + armSwing, -7.4, shoulder - 6.2, 1.75, 1.3, links, torsoYaw);
+    addBoneRot(torsoBuf, 1.6 + armSwing, -7.4, shoulder - 6.2, 4 + armSwing, -7.2, shoulder - 8.5, 1.45, 1.1, plate, torsoYaw);
+    const shieldX = 4.4 + armSwing;
+    const shieldY = -8.1;
+    const shieldZ = shoulder - 7.8;
+    addBoxRot(torsoBuf, shieldX, shieldY, shieldZ + 1, .7, 3, 4.2, steel, torsoYaw, 0, 0, 0, .16);
+    addTriRot(torsoBuf, shieldX + .9, shieldY - 3.1, shieldZ - 2.9, shieldX + .9, shieldY + 3.1, shieldZ - 2.9, shieldX + .9, shieldY, shieldZ - 7.2, plate, torsoYaw);
+    addBoxRot(torsoBuf, shieldX + .9, shieldY, shieldZ + 1, .25, 2.55, 3.55, capeBright, torsoYaw, 0, 0, 0, .16);
+    addBoneRot(torsoBuf, shieldX + 1.2, shieldY, shieldZ + 4.4, shieldX + 1.2, shieldY, shieldZ - 5.1, .28, .28, gold, torsoYaw);
+    addBoneRot(torsoBuf, shieldX + 1.2, shieldY - 2.3, shieldZ + 1.2, shieldX + 1.2, shieldY + 2.3, shieldZ + 1.2, .28, .28, gold, torsoYaw);
 
-    // Sword Arm & Gleaming Broad Greatsword
-    const swing = slashProgress > 0 ? Math.sin(slashProgress * Math.PI) : 0;
-    const swAng = -0.35 + swing * 2.15;
-    const swElev = 6.0 + (slashProgress > 0 ? Math.sin(slashProgress * Math.PI * 2) * 5.2 : 0);
-    const elbX = 2.4 + Math.cos(swAng) * 1.8;
-    const elbY = 7.4 + Math.sin(swAng) * 1.6;
-    const elbZ = baseZ + 14.8 - swing * 1.2;
-    const handX = 3.8 + Math.cos(swAng) * 3.8;
-    const handY = 7.8 + Math.sin(swAng) * 3.5;
-    const handZ = baseZ + 13.4 - swing * 2.5;
-    addBoneRot(buf, 0.6, 7.0, baseZ + 16.8, elbX, elbY, elbZ, 2.4, 2.0, darkSteel, yaw);
-    addBoneRot(buf, elbX, elbY, elbZ, handX, handY, handZ, 2.2, 1.9, armorMat, yaw);
-
-    const dirX = Math.cos(swAng + 0.45);
-    const dirY = Math.sin(swAng + 0.45);
-    const tipX = handX + dirX * 20.5;
-    const tipY = handY + dirY * 17.0;
-    const tipZ = handZ + swElev;
-    addBoneRot(buf, handX, handY, handZ, handX - dirX * 2.8, handY - dirY * 2.2, handZ - 2.2, 1.4, 1.2, bladeMats.hilt, yaw);
-    addEllipRot(buf, handX - dirX * 3.0, handY - dirY * 2.4, handZ - 2.3, 1.7, 1.7, 1.7, goldTrim, yaw);
-    addBoneRot(buf, handX - dirY * 4.0, handY + dirX * 4.0, handZ + 0.4, handX + dirY * 4.0, handY - dirX * 4.0, handZ + 0.4, 1.25, 1.25, goldTrim, yaw);
-    addBoneRot(buf, handX, handY, handZ, tipX, tipY, tipZ, 2.1, 0.8, bladeMats.blade, yaw);
-    addBoneRot(buf, lerp(handX, tipX, 0.1), lerp(handY, tipY, 0.1), lerp(handZ, tipZ, 0.1) + 0.6, tipX, tipY, tipZ + 0.6, 1.2, 0.55, bladeMats.edge, yaw);
+    // A tapered longsword sweeps through the attack, with an actual fine point.
+    const attack = clamp(slashProgress, 0, 1);
+    const angle = poseAt(attack, [[0, -.5], [.2, -1.65], [.57, 1.8], [.76, 2.05], [1, -.5]]);
+    const handRaise = poseAt(attack, [[0, 0], [.2, 5], [.57, -1.2], [.76, -2.3], [1, 0]]);
+    const armCounter = walking ? Math.sin(gaitPhase) * activity * 1.9 * (1 - Math.sin(attack * Math.PI)) : 0;
+    const elbow = [2.2 + Math.cos(angle) * 1.6 + armCounter * .5, 5.5 + Math.sin(angle) * 1.8, shoulder - 5.3 + handRaise * .5];
+    const hand = [4.1 + Math.cos(angle) * 3 + armCounter, 5.8 + Math.sin(angle) * 3, shoulder - 8.2 + handRaise];
+    addBoneRot(torsoBuf, 0, 5.9, shoulder - 1.2, ...elbow, 1.75, 1.3, links, torsoYaw);
+    addBoneRot(torsoBuf, ...elbow, ...hand, 1.45, 1.1, plate, torsoYaw);
+    const dx = Math.cos(angle + .55), dy = Math.sin(angle + .55);
+    const bladeLift = poseAt(attack, [[0, 7.8], [.2, 13.8], [.57, -2.5], [.76, -3.5], [1, 7.8]]);
+    const tip = [hand[0] + dx * 23.6, hand[1] + dy * 23.6, hand[2] + bladeLift];
+    addBoneRot(torsoBuf, hand[0] - dx * 3.2, hand[1] - dy * 3.2, hand[2] - 1.2, ...hand, .65, .65, leather, torsoYaw);
+    addEllipRot(torsoBuf, hand[0] - dx * 3.5, hand[1] - dy * 3.5, hand[2] - 1.35, .9, .9, .9, gold, torsoYaw);
+    addBoneRot(torsoBuf, hand[0] - dy * 3.3, hand[1] + dx * 3.3, hand[2] + .2, hand[0] + dy * 3.3, hand[1] - dx * 3.3, hand[2] + .2, .5, .5, gold, torsoYaw);
+    addBoneRot(torsoBuf, ...hand, ...tip, 1.05, .12, blade.blade, torsoYaw);
+    addBoneRot(torsoBuf, hand[0] + .3, hand[1], hand[2] + .4, tip[0], tip[1], tip[2] + .1, .35, .08, blade.edge, torsoYaw);
   }
 }
 
 /**
- * Ultra-Detailed Skeleton, Skeleton Archer & Nightfang Wolf 3D Models!
+ * Articulated creatures: distinct anatomy, material families and readable attack poses.
  */
 export function buildBaseMob3D(buf, e, elapsed) {
   const flash = e.hitFlash > 0;
   const isStunned = e.stunTimer > 0 || e.animState === 'stagger';
-  const yaw = Math.atan2(e.dirY || 0, e.dirX || 1) + (isStunned ? Math.sin(elapsed * 18) * 0.25 : 0);
-  const bob = e.alive ? Math.sin(elapsed * (e.moving ? 8.5 : 3.0) + e.phase) * 1.4 : 0;
-  const stride = e.moving ? Math.sin(elapsed * 8.5 + e.phase) * 5.2 : 0;
+  const yaw = (e.visualYaw ?? Math.atan2(e.dirY ?? 0, e.dirX ?? 1)) + (isStunned ? Math.sin(elapsed * 18) * .16 : 0);
+  const move = clamp(e.visualMove ?? (e.moving ? 1 : 0), 0, 1);
+  const gait = e.visualGaitPhase ?? elapsed * 8.5 + (e.phase || 0);
+  const smooth = t => { t = clamp(t, 0, 1); return t * t * (3 - 2 * t); };
+  const windAmount = clamp(e.visualWindup ?? (e.windup > 0 || e.animState === 'windup' ? 1 : 0), 0, 1);
+  const strikeAmount = clamp(e.visualStrike ?? (e.animState === 'strike' || e.strikeTimer > 0 ? 1 : 0), 0, 1);
+  const progress = clamp(e.visualAttackProgress ?? (strikeAmount ? 1 - (e.strikeTimer || 0) / .34 : 1), 0, 1);
+  const impact = Math.sin(progress * Math.PI) * strikeAmount;
+  const bob = e.alive === false ? 0 : Math.sin(elapsed * 2.5 + (e.phase || 0)) * .28 + (Math.cos(gait * 2) - 1) * move * .38;
+  const stride = Math.sin(gait) * 5.2 * move;
+  const legCycle = (offset = 0, reach = 4.5, height = 3, contact = .62) => {
+    const p = (((gait + offset) / (Math.PI * 2)) % 1 + 1) % 1;
+    if (p < contact) return { x: lerp(reach, -reach, p / contact) * move, lift: 0 };
+    const t = (p - contact) / (1 - contact), velocity = -2 * reach * (1 - contact) / contact;
+    return { x: (lerp(-reach, reach, smooth(t)) + (2 * t ** 3 - 3 * t * t + t) * velocity) * move,
+      lift: Math.sin(Math.PI * t) ** 2 * height * move };
+  };
+  // The spine carries weight and recoil; planted extremities keep their separate foot trajectories.
+  const raw = buf, c = Math.cos(yaw), s = Math.sin(yaw);
+  const low = ['wolf', 'grave_scarab', 'thorn_deer', 'tide_crab'].includes(e.kind);
+  const pose = (wx, wy, z) => {
+    let x = wx * c + wy * s, y = -wx * s + wy * c;
+    const weight = smooth((z - (low ? 7 : 10)) / (low ? 28 : 20));
+    const twist = (Math.sin(gait) * move * .055 - windAmount * .08 + impact * .15) * weight;
+    const ct = Math.cos(twist), st = Math.sin(twist), oldX = x;
+    x = x * ct - y * st + (-1.1 * windAmount + 2.8 * impact + move * .45) * weight;
+    y = oldX * st + y * ct + Math.sin(gait - .25) * move * .4 * weight;
+    if (!low) {
+      const armWeight = smooth((Math.abs(y) - 4.5) / 2) * smooth((z - 10) / 4) * (1 - smooth((z - 24) / 6));
+      const arm = Math.sin(gait + (y > 0 ? Math.PI : 0)) * move * (1 - windAmount) * (1 - strikeAmount) * armWeight;
+      x += arm * 1.4; z += arm * .35;
+    }
+    return [x * c - y * s, x * s + y * c, z];
+  };
+  buf = {
+    addEllipsoid(x, y, z, ...rest) { raw.addEllipsoid(...pose(x, y, z), ...rest); },
+    addBox(x, y, z, ...rest) { raw.addBox(...pose(x, y, z), ...rest); },
+    addCapsule(ax, ay, az, bx, by, bz, ...rest) { raw.addCapsule(...pose(ax, ay, az), ...pose(bx, by, bz), ...rest); },
+    addTri(ax, ay, az, bx, by, bz, cx, cy, cz, ...rest) { raw.addTri(...pose(ax, ay, az), ...pose(bx, by, bz), ...pose(cx, cy, cz), ...rest); }
+  };
   const sc = e.isElite ? 1.18 : 1.0;
+
+  if (buildExtendedMob3D(buf, e, elapsed, { yaw, bob, stride, sc, flash, gait, move, windAmount, strikeAmount, impact, progress, legCycle })) return;
 
   if (e.kind === 'skeleton' || e.kind === 'skeleton_archer') {
     const boneBright = flash ? matRgb(1, 1, 1, 6, 0.85) : isStunned ? matRgb(1, 0.92, 0.4, 6) : matRgb(0.96, 0.98, 1.0, 6);
@@ -376,20 +499,19 @@ export function buildBaseMob3D(buf, e, elapsed) {
     const eyeGlow = matRgb(1.0, 0.28, 0.2, 2, 0.95);
     const cloakMat = e.isElite ? matRgb(0.55, 0.14, 0.22, 1) : matRgb(0.28, 0.34, 0.48, 1);
 
-    const flap = Math.sin(elapsed * 4.2 + e.phase) * 2.2;
+    const flap = Math.sin(elapsed * 4.2 + (e.phase || 0)) * 2.2;
     addBoneRot(buf, -1.5, 0, 21.5 + bob, -8.5, flap * 0.5, 5.5, 4.2, 3.2, cloakMat, yaw);
 
-    const kxL = stride * 0.55;
-    const kxR = -stride * 0.55;
-    const fzL = Math.max(0, -stride * 0.35);
-    const fzR = Math.max(0, stride * 0.35);
+    const footL = legCycle(0), footR = legCycle(Math.PI);
+    const kxL = footL.x * .45 + footL.lift * .4, kxR = footR.x * .45 + footR.lift * .4;
+    const fzL = footL.lift, fzR = footR.lift;
     addBoneRot(buf, 0, -3.1, 12.2 + bob, kxL, -3.3, 6.2 + bob * 0.5 + fzL * 0.6, 1.75, 1.45, boneDark, yaw);
-    addBoneRot(buf, kxL, -3.3, 6.2 + bob * 0.5 + fzL * 0.6, stride, -3.3, fzL + 0.9, 1.45, 1.25, boneDark, yaw);
-    addBoxRot(buf, stride + 1.0, -3.3, fzL + 0.65, 1.7, 1.2, 0.85, boneBright, yaw);
+    addBoneRot(buf, kxL, -3.3, 6.2 + bob * 0.5 + fzL * 0.6, footL.x, -3.3, fzL + 0.9, 1.45, 1.25, boneDark, yaw);
+    addBoxRot(buf, footL.x + 1.0, -3.3, fzL + 0.65, 1.7, 1.2, 0.85, boneBright, yaw);
 
     addBoneRot(buf, 0, 3.1, 12.2 + bob, kxR, 3.3, 6.2 + bob * 0.5 + fzR * 0.6, 1.75, 1.45, boneBright, yaw);
-    addBoneRot(buf, kxR, 3.3, 6.2 + bob * 0.5 + fzR * 0.6, -stride, 3.3, fzR + 0.9, 1.45, 1.25, boneBright, yaw);
-    addBoxRot(buf, -stride + 1.0, 3.3, fzR + 0.65, 1.7, 1.2, 0.85, boneBright, yaw);
+    addBoneRot(buf, kxR, 3.3, 6.2 + bob * 0.5 + fzR * 0.6, footR.x, 3.3, fzR + 0.9, 1.45, 1.25, boneBright, yaw);
+    addBoxRot(buf, footR.x + 1.0, 3.3, fzR + 0.65, 1.7, 1.2, 0.85, boneBright, yaw);
 
     addEllipRot(buf, 0, 0, 12.6 + bob, 3.4, 4.4, 2.2, boneDark, yaw);
     addBoneRot(buf, -0.5, 0, 12.8 + bob, 0, 0, 23.0 + bob, 2.3, 2.0, boneDark, yaw);
@@ -412,7 +534,7 @@ export function buildBaseMob3D(buf, e, elapsed) {
       addBoneRot(buf, 0.6, 2.4, 32.5 + bob, 0.6, 3.4, 36.2 + bob, 0.9, 0.35, matRgb(1.0, 0.82, 0.26, 2, 0.65), yaw);
     }
 
-    const windLift = e.windup > 0 ? 7.5 : 0;
+    const windLift = windAmount * 7.5 - impact * 4.5;
     if (e.kind === 'skeleton_archer') {
       const wood = matRgb(0.72, 0.48, 0.24, 1);
       addBoneRot(buf, 0.4, -4.8, 21.4 + bob, 5.8, -1.8, 20.4 + bob, 1.45, 1.2, boneBright, yaw);
@@ -435,12 +557,12 @@ export function buildBaseMob3D(buf, e, elapsed) {
     const zBody = 10.2 + bob * 0.8;
 
     for (const side of [-1, 1]) {
-      const pF = e.moving ? Math.sin(elapsed * 11 + e.phase + side * 1.4) * 4.8 : 0;
-      const pB = e.moving ? -Math.sin(elapsed * 11 + e.phase + side * 1.4) * 4.8 : 0;
-      addBoneRot(buf, 6.8, side * 3.4, zBody - 1, 6.4 + pF * 0.5, side * 3.6, 4.8 + Math.max(0, pF * 0.35), 2.2, 1.6, furDark, yaw);
-      addBoneRot(buf, 6.4 + pF * 0.5, side * 3.6, 4.8, 7.0 + pF, side * 3.6, Math.max(0, pF * 0.3) + 0.8, 1.6, 1.25, furRim, yaw);
-      addBoneRot(buf, -6.8, side * 3.4, zBody - 1, -8.0 + pB * 0.5, side * 3.6, 5.0 + Math.max(0, pB * 0.35), 2.3, 1.6, furDark, yaw);
-      addBoneRot(buf, -8.0 + pB * 0.5, side * 3.6, 5.0, -6.6 + pB, side * 3.6, Math.max(0, pB * 0.3) + 0.8, 1.6, 1.25, furRim, yaw);
+      const fore = legCycle(side < 0 ? 0 : Math.PI, 5.1, 3.8, .49), rear = legCycle((side < 0 ? 0 : Math.PI) + Math.PI, 5.1, 3.5, .49);
+      const pF = fore.x, pB = rear.x;
+      addBoneRot(buf, 6.8, side * 3.4, zBody - 1, 6.4 + pF * 0.5, side * 3.6, 4.8 + fore.lift * .5, 2.2, 1.6, furDark, yaw);
+      addBoneRot(buf, 6.4 + pF * 0.5, side * 3.6, 4.8 + fore.lift * .5, 7.0 + pF, side * 3.6, fore.lift + 0.8, 1.6, 1.25, furRim, yaw);
+      addBoneRot(buf, -6.8, side * 3.4, zBody - 1, -8.0 + pB * 0.5, side * 3.6, 5.0 + rear.lift * .5, 2.3, 1.6, furDark, yaw);
+      addBoneRot(buf, -8.0 + pB * 0.5, side * 3.6, 5.0 + rear.lift * .5, -6.6 + pB, side * 3.6, rear.lift + 0.8, 1.6, 1.25, furRim, yaw);
     }
     addEllipRot(buf, -5.0, 0, zBody, 7.2 * sc, 4.8 * sc, 5.0 * sc, furDark, yaw, 0, 0, 0, 0.38);
     addEllipRot(buf, 5.0, 0, zBody + 1.4, 6.6 * sc, 5.2 * sc, 5.4 * sc, furRim, yaw, 0, 0, 0, 0.45);
@@ -453,14 +575,18 @@ export function buildBaseMob3D(buf, e, elapsed) {
     addBoneRot(buf, 9.0, 2.5, zBody + 5.0, 8.4, 3.2, zBody + 9.4, 1.45, 0.5, furRim, yaw);
     addBoxRot(buf, 12.0, -1.8, zBody + 3.8, 1.0, 0.9, 0.9, matRgb(1.0, 0.25, 0.22, 2, 0.95), yaw);
     addBoxRot(buf, 12.0, 1.8, zBody + 3.8, 1.0, 0.9, 0.9, matRgb(1.0, 0.25, 0.22, 2, 0.95), yaw);
-    addBoneRot(buf, -10.8, 0, zBody + 1.2, -15.4, Math.sin(elapsed * 6 + e.phase) * 1.4, zBody + 0.6, 2.7, 1.9, furDark, yaw);
-    addBoneRot(buf, -15.4, Math.sin(elapsed * 6 + e.phase) * 1.4, zBody + 0.6, -19.6, Math.sin(elapsed * 6 + e.phase) * 2.6, zBody - 1.8, 2.1, 1.1, furRim, yaw);
+    addBoneRot(buf, -10.8, 0, zBody + 1.2, -15.4, Math.sin(elapsed * 2.2 + gait * .6 - .8) * 1.4, zBody + 0.6, 2.7, 1.9, furDark, yaw);
+    addBoneRot(buf, -15.4, Math.sin(elapsed * 2.2 + gait * .6 - .8) * 1.4, zBody + 0.6, -19.6, Math.sin(elapsed * 2.2 + gait * .6 - .8) * 2.6, zBody - 1.8, 2.1, 1.1, furRim, yaw);
   } else if (e.kind === 'bog_stalker') {
     const hideDark = flash ? matRgb(1, 1, 1, 3, 0.85) : matRgb(0.24, 0.4, 0.28, 3);
-    const mossCap = flash ? matRgb(1, 1, 1, 5, 0.85) : matRgb(0.32, 0.82, 0.36, 5);
+    const mossCap = flash ? matRgb(1, 1, 1, 5, 0.85) : matRgb(0.35, 0.51, 0.31, 5);
     const eyeAmber = matRgb(1.0, 0.74, 0.18, 2, 0.95);
-    addBoneRot(buf, 0, -4.4, 12 + bob, stride * 0.5, -4.6, 1.2, 3.2, 2.6, hideDark, yaw);
-    addBoneRot(buf, 0, 4.4, 12 + bob, -stride * 0.5, 4.6, 1.2, 3.2, 2.6, hideDark, yaw);
+    for (const side of [-1, 1]) {
+      const foot = legCycle(side < 0 ? 0 : Math.PI, 3.8, 2.7, .65);
+      const kneeX = foot.x * .45 + foot.lift * .4, kneeZ = 12 * .5 + foot.lift * .5;
+      addBoneRot(buf, 0, side * 4.4, 12 + bob, kneeX, side * 4.6, kneeZ, 3.2, 2.6, hideDark, yaw);
+      addBoneRot(buf, kneeX, side * 4.6, kneeZ, foot.x, side * 4.6, 1.2 + foot.lift, 2.6, 2.08, hideDark, yaw);
+    }
     addEllipRot(buf, 0, 0, 19 + bob, 6.8 * sc, 8.2 * sc, 7.6 * sc, hideDark, yaw);
     addEllipRot(buf, 0.6, 0, 24.5 + bob, 6.0 * sc, 7.4 * sc, 3.8 * sc, mossCap, yaw);
     addEllipRot(buf, 0, -9.2, 23 + bob, 4.4 * sc, 4.2 * sc, 4.2 * sc, mossCap, yaw);
@@ -468,11 +594,21 @@ export function buildBaseMob3D(buf, e, elapsed) {
     addEllipRot(buf, 3.2, 0, 27 + bob, 4.4, 4.0, 4.2, hideDark, yaw);
     addBoxRot(buf, 7.2, -1.6, 27.2 + bob, 1.0, 1.0, 1.0, eyeAmber, yaw);
     addBoxRot(buf, 7.2, 1.6, 27.2 + bob, 1.0, 1.0, 1.0, eyeAmber, yaw);
-    const smash = e.windup > 0 ? 9 : 0;
+    const smash = windAmount * 9 - impact * 5;
     addBoneRot(buf, 1, -9.5, 22 + bob, 6, -10.5, 11 + bob, 2.8, 3.2, hideDark, yaw);
     addBoneRot(buf, 1, 9.5, 22 + bob, 8, 10.5, 13 + bob + smash, 3.0, 3.8, mossCap, yaw);
+    // Fungal shelf plates, hanging reeds and a tusked face distinguish the swamp brute.
+    for (const side of [-1, 1]) {
+      addBoneRot(buf, 5.6, side * 2.5, 24.5 + bob, 8.4, side * 3.4, 28.5 + bob, 1.0, 0.3, matRgb(0.68, 0.64, 0.39, 6), yaw);
+      addBoneRot(buf, -1.4, side * 10, 24 + bob, 0.7, side * 12.4, 15 + bob, 0.7, 0.3, mossCap, yaw);
+      for (let cap = 0; cap < 2; cap++) {
+        addEllipRot(buf, -2 + cap * 4, side * (7.2 + cap), 27.1 + bob, 2.0, 2.2, 0.8, matRgb(0.57, 0.55, 0.31, 5), yaw);
+      }
+      const foot = legCycle(side < 0 ? 0 : Math.PI, 3.8, 2.7, .65);
+      addEllipRot(buf, foot.x + 1.4, side * 4.6, 1 + foot.lift, 3.4, 2.4, 1.2, hideDark, yaw);
+    }
   } else if (e.kind === 'ash_wraith') {
-    const hz = 7 + Math.sin(elapsed * 3.4 + e.phase) * 2.5;
+    const hz = 7 + Math.sin(elapsed * 3.4 + (e.phase || 0)) * 2.5;
     const shroud = flash ? matRgb(1, 1, 1, 1, 0.85) : matRgb(0.32, 0.24, 0.68, 1);
     const soul = matRgb(0.45, 0.94, 1.0, 2, 0.95);
     const skull = matRgb(0.92, 0.96, 1.0, 6);
@@ -482,14 +618,30 @@ export function buildBaseMob3D(buf, e, elapsed) {
     addEllipRot(buf, 2.6, 0, hz + 25, 3.2, 3.0, 3.4, skull, yaw);
     addBoxRot(buf, 5.4, -1.3, hz + 25.2, 0.9, 0.9, 0.9, soul, yaw);
     addBoxRot(buf, 5.4, 1.3, hz + 25.2, 0.9, 0.9, 0.9, soul, yaw);
-    addBoneRot(buf, 1, -7, hz + 20, 9, -8, hz + 16 + (e.windup > 0 ? 6 : 0), 1.8, 0.8, soul, yaw);
-    addBoneRot(buf, 1, 7, hz + 20, 9, 8, hz + 16 + (e.windup > 0 ? 6 : 0), 1.8, 0.8, soul, yaw);
+    addBoneRot(buf, 1, -7, hz + 20, 9, -8, hz + 16 + (windAmount * 6 - impact * 2), 1.8, 0.8, soul, yaw);
+    addBoneRot(buf, 1, 7, hz + 20, 9, 8, hz + 16 + (windAmount * 6 - impact * 2), 1.8, 0.8, soul, yaw);
+    for (let strip = -2; strip <= 2; strip++) {
+      const flap = Math.sin(elapsed * 4.5 + strip + (e.phase || 0)) * 1.6;
+      addTriRot(buf, -1, strip * 2, hz + 13, 2, strip * 2 + 1.8, hz + 13,
+        -5 + flap, strip * 3, hz - 3 + Math.abs(strip), shroud, yaw);
+    }
+    addBoneRot(buf, -2.1, 0, hz + 19, -2.1, 0, hz + 28, 0.7, 0.7, skull, yaw);
+    for (const side of [-1, 1]) {
+      for (let finger = 0; finger < 2; finger++) {
+        addBoneRot(buf, 9, side * 8, hz + 16 + (windAmount * 6 - impact * 2), 13 + finger,
+          side * (7.4 + finger * 1.3), hz + 12 + (windAmount * 6 - impact * 2), 0.55, 0.2, skull, yaw);
+      }
+    }
   } else if (e.kind === 'crimson_gargoyle') {
     const rock = flash ? matRgb(1, 1, 1, 3, 0.85) : matRgb(0.48, 0.44, 0.56, 3);
     const ruby = matRgb(1.0, 0.24, 0.3, 2, 0.92);
-    const wingZ = Math.sin(elapsed * 5 + e.phase) * 4;
-    addBoneRot(buf, 0, -4, 12 + bob, stride * 0.5, -4.4, 1, 2.6, 1.8, rock, yaw);
-    addBoneRot(buf, 0, 4, 12 + bob, -stride * 0.5, 4.4, 1, 2.6, 1.8, rock, yaw);
+    const wingZ = Math.sin(elapsed * 2.1 + gait * .7 - .4) * (1.4 + move * 2.6) + windAmount * 3 - impact * 3;
+    for (const side of [-1, 1]) {
+      const foot = legCycle(side < 0 ? 0 : Math.PI, 3.8, 2.7, .65);
+      const kneeX = foot.x * .45 + foot.lift * .4, kneeZ = 12 * .5 + foot.lift * .5;
+      addBoneRot(buf, 0, side * 4, 12 + bob, kneeX, side * 4.4, kneeZ, 2.6, 1.8, rock, yaw);
+      addBoneRot(buf, kneeX, side * 4.4, kneeZ, foot.x, side * 4.4, 1.2 + foot.lift, 1.8, 1.4400000000000002, rock, yaw);
+    }
     addEllipRot(buf, 0, 0, 19 + bob, 5.2, 6.0, 6.8, rock, yaw);
     addEllipRot(buf, 1.5, 0, 27.5 + bob, 4.2, 3.8, 4.0, rock, yaw);
     addBoneRot(buf, 1, -2.6, 30 + bob, -3.5, -5.8, 36 + bob, 1.4, 0.45, rock, yaw);
@@ -500,33 +652,66 @@ export function buildBaseMob3D(buf, e, elapsed) {
       addTriRot(buf, -1, side * 5, 22 + bob, -4, side * 20, 31 + wingZ, -9, side * 14, 16 + wingZ * 0.5, rock, yaw);
       addBoneRot(buf, -1, side * 5, 22 + bob, -4, side * 20, 31 + wingZ, 1.8, 0.8, ruby, yaw);
     }
+    const tail = Math.sin(elapsed * 2 + gait * .5 - .8) * (1.2 + move * 1.3);
+    addBoneRot(buf, -4, 0, 16 + bob, -12, tail, 8, 1.7, 1.0, rock, yaw);
+    addBoneRot(buf, -12, tail, 8, -17, tail + 2, 12, 1.0, 0.3, rock, yaw);
+    for (const side of [-1, 1]) {
+      addBoneRot(buf, 0, side * 5.5, 23 + bob, 7, side * 8, 14 + bob, 1.9, 1.2, rock, yaw);
+      addBoneRot(buf, 7, side * 8, 14 + bob, 10.5, side * 9, 11 + bob, 1.1, 0.3, rock, yaw);
+      const foot = legCycle(side < 0 ? 0 : Math.PI, 3.8, 2.7, .65);
+      for (let toe = 0; toe < 2; toe++) addBoneRot(buf, foot.x + 1, side * 4.4 + toe, 1 + foot.lift, foot.x + 5, side * 4.4 + toe, .4 + foot.lift, .6, .2, rock, yaw);
+      addBoneRot(buf, 4.7, side * 3, 20 + bob, 4.5, side * 2.5, 25 + bob, 0.5, 0.5, ruby, yaw);
+    }
   } else if (e.kind === 'iron_sentinel') {
     const steel = flash ? matRgb(1, 1, 1, 2, 0.85) : matRgb(0.72, 0.8, 0.9, 2);
-    const brass = matRgb(0.96, 0.76, 0.28, 2, 0.25);
+    const brass = matRgb(0.70, 0.58, 0.34, 2, 0.06);
     const core = matRgb(0.36, 0.92, 1.0, 2, 0.95);
-    addBoneRot(buf, 0, -4.5, 13 + bob, stride * 0.5, -4.8, 1.2, 2.8, 2.4, steel, yaw);
-    addBoneRot(buf, 0, 4.5, 13 + bob, -stride * 0.5, 4.8, 1.2, 2.8, 2.4, steel, yaw);
+    for (const side of [-1, 1]) {
+      const foot = legCycle(side < 0 ? 0 : Math.PI, 3.8, 2.7, .65);
+      const kneeX = foot.x * .45 + foot.lift * .4, kneeZ = 13 * .5 + foot.lift * .5;
+      addBoneRot(buf, 0, side * 4.5, 13 + bob, kneeX, side * 4.8, kneeZ, 2.8, 2.4, steel, yaw);
+      addBoneRot(buf, kneeX, side * 4.8, kneeZ, foot.x, side * 4.8, 1.2 + foot.lift, 2.4, 1.92, steel, yaw);
+    }
     addBoxRot(buf, 0, 0, 20 + bob, 5.4, 7.2, 7.6, steel, yaw);
     addEllipRot(buf, 5.2, 0, 21 + bob, 2.4, 2.6, 2.8, core, yaw);
     addEllipRot(buf, 0.4, -9, 25 + bob, 3.8, 3.6, 3.4, brass, yaw);
     addEllipRot(buf, 0.4, 9, 25 + bob, 3.8, 3.6, 3.4, brass, yaw);
     addEllipRot(buf, 0.8, 0, 29.5 + bob, 3.8, 3.6, 4.2, steel, yaw);
     addBoxRot(buf, 4.4, 0, 29.5 + bob, 1.0, 2.8, 0.9, core, yaw);
-    addBoneRot(buf, 1, 9, 23 + bob, 8, 9.5, 16 + bob + (e.windup > 0 ? 8 : 0), 2.2, 1.8, steel, yaw);
-    addBoxRot(buf, 11, 9.5, 22 + bob + (e.windup > 0 ? 8 : 0), 2.8, 1.4, 5.6, brass, yaw);
+    addBoneRot(buf, 1, 9, 23 + bob, 8, 9.5, 16 + bob + (windAmount * 8 - impact * 4), 2.2, 1.8, steel, yaw);
+    addBoxRot(buf, 11, 9.5, 22 + bob + (windAmount * 8 - impact * 4), 2.8, 1.4, 5.6, brass, yaw);
+    addBoneRot(buf, 0, -8, 23 + bob, 5, -10, 16 + bob, 2.3, 1.8, steel, yaw);
+    addBoxRot(buf, 6, -10, 18 + bob, 1.3, 3.4, 6.6, steel, yaw, 0, 0, 0, 0.15);
+    addBoxRot(buf, 7.1, -10, 18 + bob, 0.35, 0.6, 4.4, brass, yaw, 0, 0, 0, 0.15);
+    for (const side of [-1, 1]) {
+      addBoxRot(buf, 1, side * 5, 12 + bob, 3.5, 2.1, 2.1, brass, yaw);
+      const foot = legCycle(side < 0 ? 0 : Math.PI, 3.8, 2.7, .65);
+      addEllipRot(buf, foot.x + 1, side * 4.8, 1 + foot.lift, 3.1, 2.5, 1.1, steel, yaw);
+      for (const height of [18, 23]) addEllipRot(buf, 5.5, side * 4.5, height + bob, 0.55, 0.55, 0.55, brass, yaw);
+    }
   } else {
     const bark = flash ? matRgb(1, 1, 1, 1, 0.85) : matRgb(0.46, 0.3, 0.18, 1);
-    const leaf = matRgb(0.28, 0.78, 0.36, 5);
+    const leaf = matRgb(0.31, 0.48, 0.29, 5);
     const heart = matRgb(0.45, 1.0, 0.56, 2, 0.92);
-    addBoneRot(buf, 0, -4.4, 12 + bob, stride * 0.5, -5.0, 1.0, 2.8, 2.2, bark, yaw);
-    addBoneRot(buf, 0, 4.4, 12 + bob, -stride * 0.5, 5.0, 1.0, 2.8, 2.2, bark, yaw);
+    for (const side of [-1, 1]) {
+      const foot = legCycle(side < 0 ? 0 : Math.PI, 3.8, 2.7, .65);
+      const kneeX = foot.x * .45 + foot.lift * .4, kneeZ = 12 * .5 + foot.lift * .5;
+      addBoneRot(buf, 0, side * 4.4, 12 + bob, kneeX, side * 5.0, kneeZ, 2.8, 2.2, bark, yaw);
+      addBoneRot(buf, kneeX, side * 5.0, kneeZ, foot.x, side * 5.0, 1.2 + foot.lift, 2.2, 1.7600000000000002, bark, yaw);
+    }
     addBoneRot(buf, 0, 0, 12 + bob, 0, 0, 27 + bob, 5.6, 4.2, bark, yaw);
     addEllipRot(buf, 3.8, 0, 20 + bob, 2.4, 2.4, 2.6, heart, yaw);
     addEllipRot(buf, 0, 0, 30 + bob, 7.6, 7.6, 5.4, leaf, yaw);
     addEllipRot(buf, -2, -5, 28 + bob, 4.5, 4.5, 4.0, leaf, yaw);
     addEllipRot(buf, 2, 5, 28 + bob, 4.5, 4.5, 4.0, leaf, yaw);
-    addBoneRot(buf, 1, -6.5, 22 + bob, 8, -8, 13 + bob + (e.windup > 0 ? 7 : 0), 2.4, 1.4, bark, yaw);
-    addBoneRot(buf, 1, 6.5, 22 + bob, 8, 8, 13 + bob + (e.windup > 0 ? 7 : 0), 2.4, 1.4, bark, yaw);
+    addBoneRot(buf, 1, -6.5, 22 + bob, 8, -8, 13 + bob + (windAmount * 7 - impact * 3), 2.4, 1.4, bark, yaw);
+    addBoneRot(buf, 1, 6.5, 22 + bob, 8, 8, 13 + bob + (windAmount * 7 - impact * 3), 2.4, 1.4, bark, yaw);
+    for (const side of [-1, 1]) {
+      addBoneRot(buf, -1, side * 3.5, 31 + bob, -4, side * 8, 37 + bob, 1.1, 0.4, bark, yaw);
+      addBoneRot(buf, -3, side * 6.5, 35 + bob, 1, side * 10, 38 + bob, 0.65, 0.2, bark, yaw);
+      for (let claw = 0; claw < 3; claw++) addBoneRot(buf, 8, side * 8, 13 + bob + (windAmount * 7 - impact * 3),
+        12 + claw * 0.5, side * (6.3 + claw * 1.5), 9 + bob + (windAmount * 7 - impact * 3), 0.7, 0.25, bark, yaw);
+    }
   }
 }
 
@@ -542,10 +727,12 @@ export function buildAdventurer3D(buf, p, elapsed) {
   const st = ADVENTURER_STYLES[(p.styleIdx || 0) % ADVENTURER_STYLES.length];
   buildHeroKnight3D(buf, {
     facing: p.dirX < -0.2 ? 'left' : 'right',
-    headingYaw: Math.atan2(p.dirY || 0, p.dirX || 1),
+    headingYaw: p.visualYaw ?? Math.atan2(p.dirY ?? 0, p.dirX ?? 1),
     isMounted: p.mounted,
     isMoving: p.moving,
-    gaitPhase: elapsed * 7 + p.phase,
+    gaitPhase: p.visualGaitPhase ?? elapsed * 7 + (p.phase || 0),
+    moveBlend: p.visualMove,
+    turnLean: p.turnLean,
     gallopBlend: 0.4,
     slashProgress: p.slashTimer > 0 ? 1 - p.slashTimer / 0.25 : 0,
     swordFx: p.swordFx,
@@ -568,518 +755,788 @@ export function buildAdventurer3D(buf, p, elapsed) {
 
 
 /**
- * True Semi-3D Volumetric & Articulated Models for ALL 5 World Bosses!
+ * Volumetric articulated models for the eight world bosses.
  * Features real 3D height (Z), fur/stone/plate surface normals, Z-buffered self-occlusion,
  * and animated multi-pose state machines (idle / walk / windup / special_windup / strike / special / stagger).
  */
 export function buildBoss3D(buf, e, elapsed) {
-  const animState = e.animState || (e.stunTimer > 0 ? 'stagger' : e.windup > 0 ? 'windup' : e.moving ? 'walk' : 'idle');
-  const isStunned = e.stunTimer > 0 || animState === 'stagger';
-  const isWindup = animState === 'windup' || animState === 'special_windup' || e.windup > 0;
-  const isSpecialWindup = animState === 'special_windup';
-  const isStrike = animState === 'strike';
-  const isSpecial = animState === 'special';
-  const strikeP = isStrike || isSpecial ? clamp(1 - (e.strikeTimer || 0) / 0.44, 0, 1) : 0;
+  const state = e.animState || (e.stunTimer > 0 ? 'stagger' : e.windup > 0 ? 'windup' : e.moving ? 'walk' : 'idle');
+  const stunned = e.stunTimer > 0 || state === 'stagger';
+  const wind = state === 'windup' || state === 'special_windup' || e.windup > 0;
+  const charge = state === 'special_windup';
+  const strike = state === 'strike';
+  const special = state === 'special';
+  const attack = strike || special;
+  const move = clamp(e.visualMove ?? (e.moving ? 1 : 0), 0, 1);
+  const gait = e.visualGaitPhase ?? (elapsed * 8 + (e.phase || 0));
+  const windAmount = clamp(e.visualWindup ?? (wind ? 1 : 0), 0, 1);
+  const strikeAmount = clamp(e.visualStrike ?? (attack ? 1 : 0), 0, 1);
+  const specialAmount = clamp(e.visualSpecial ?? (special || charge ? 1 : 0), 0, 1);
+  const progress = clamp(e.visualAttackProgress ?? (attack ? 1 - (e.strikeTimer || 0) / .44 : strikeAmount > 0 ? 1 : 0), 0, 1);
+  const impact = Math.sin(progress * Math.PI) * strikeAmount;
   const flash = e.hitFlash > 0;
-  const yaw = Math.atan2(e.dirY || 0, e.dirX || 1) + (isStunned ? Math.sin(elapsed * 18) * 0.22 : 0);
-  const bob = e.alive ? Math.sin(elapsed * (e.moving ? 8.5 : 3.0) + e.phase) * (isStunned ? 0.6 : 1.5) : 0;
-  const stride = e.moving ? Math.sin(elapsed * 8.5 + e.phase) * 5.2 : 0;
+  const phase = Math.max(e.enraged ? 2 : 1, clamp(Number(e.bossPhase || e.combatPhase) || 1, 1, 3));
+  const yaw = (e.visualYaw ?? Math.atan2(e.dirY ?? 0, e.dirX ?? 1)) + (stunned ? Math.sin(elapsed * 18) * .16 : 0);
+  const bob = e.alive === false ? 0 : Math.sin(elapsed * 2.5 + (e.phase || 0)) * .35 + Math.cos(gait * 2) * move * .7;
+  const stride = Math.sin(gait) * 5 * move;
+  const upright = ['warden_boss','lich_boss','golem_boss','reaper_boss','behemoth_boss'].includes(e.kind);
+  // A soft spine carries weight from planted feet through the pelvis to delayed head motion.
+  // Endpoint deformation articulates capsules too; it does not bob an entire rigid statue.
+  const posture = (x, y, z) => {
+    if (!upright) return [x, y, z];
+    const w=clamp((z-18)/40,0,1), softness=w*w*(3-2*w), head=z>62?.72:1;
+    const twist=(Math.sin(gait)*move*.055 + windAmount*-.10 + impact*.17)*softness*head;
+    const c=Math.cos(twist),s=Math.sin(twist);
+    const lean=(-2.2*windAmount+6*impact+Math.sin(elapsed*2.2)*.25)*softness;
+    const shift=Math.sin(gait)*move*1.3*softness;
+    return [x*c-y*s+lean,x*s+y*c+shift,z-Math.abs(Math.sin(gait))*move*.5*softness];
+  };
+  const E = (x, y, z, rx, ry, rz, m, fur = 0) => { const p=posture(x,y,z); addEllipRot(buf, ...p, rx, ry, rz, m, yaw, 0, 0, 0, fur); };
+  const B = (ax, ay, az, bx, by, bz, ra, rb, m) => addBoneRot(buf, ...posture(ax,ay,az), ...posture(bx,by,bz), ra, rb, m, yaw);
+  const Q = (x, y, z, hx, hy, hz, m, angle = 0) => addBoxRot(buf, ...posture(x,y,z), hx, hy, hz, m, yaw, 0, 0, 0, angle);
+  const T = (ax, ay, az, bx, by, bz, cx, cy, cz, m) => addTriRot(buf, ...posture(ax,ay,az), ...posture(bx,by,bz), ...posture(cx,cy,cz), m, yaw);
+  const weaponAngle = (idle, ready, finish, turns = 2.2) => {
+    const pattern = (Number(e.attackPattern) || 0) % 2;
+    const recovery = lerp(ready - pattern*.18, finish + pattern*.3, progress*progress*(3-2*progress));
+    const sweep = lerp(recovery, ready+progress*Math.PI*turns, specialAmount);
+    return lerp(idle+(ready-idle)*windAmount,sweep,strikeAmount);
+  };
+  const M = (r, g, b, type = 2, glow = 0, bias = 1) => flash
+    ? matRgb(.94, .97, 1, type, .48, bias)
+    : matRgb(r, g, b, type, Math.min(.86, glow + (glow > 0 ? (phase - 1) * .065 : 0)), bias);
+  // Four triangular facets give crystals sharp edges instead of luminous bubbles.
+  const crystal = (x, y, z, r, h, m) => {
+    T(x-r,y,z,x,y-r,z,x,y,z+h,m); T(x,y-r,z,x+r,y,z,x,y,z+h,m);
+    T(x+r,y,z,x,y+r,z,x,y,z+h,m); T(x,y+r,z,x-r,y,z,x,y,z+h,m);
+  };
+  const ring = (x, y, z, ry, rz, m, count = 18, rotation = 0, thickness = .48) => {
+    for (let n = 0; n < count; n++) {
+      const a = n * Math.PI * 2 / count + rotation, b = a + Math.PI * 2 / count;
+      B(x,y+Math.cos(a)*ry,z+Math.sin(a)*rz,x,y+Math.cos(b)*ry,z+Math.sin(b)*rz,thickness,thickness,m);
+    }
+  };
+
+  if (e.kind === 'lich_boss' && (e.visualVariant === 'archivist' || String(e.id || '').startsWith('archive_'))) {
+    buildArchivist3D(buf, e, elapsed, { yaw, bob, flash, isWindup: wind, isStrike: strike, isSpecial: special, phase });
+    return;
+  }
 
   if (e.kind === 'spider_boss') {
-    // DUSK WIDOW (Lv 15) — Giant 3D Furred Tarantula (Segmented Shell Plates, Silk Strands, Fangs & Knee Spurs!)
-    const furBody = flash
-      ? matRgb(1, 1, 1, 4, 0.7, 1.08)
-      : isSpecialWindup
-        ? matRgb(0.68, 0.34, 0.2, 4, 0.1, 1.08)
-        : isWindup
-          ? matRgb(0.46, 0.26, 0.18, 4, 0, 1.05)
-          : matRgb(0.28, 0.23, 0.19, 4, 0, 1.06);
-    const furCrest = flash ? matRgb(1, 1, 1, 4, 0.7) : matRgb(0.66, 0.56, 0.46, 4, 0, 1.12);
-    const legDark = flash ? matRgb(1, 1, 1, 4, 0.7) : matRgb(0.24, 0.2, 0.17, 4, 0, 0.88);
-    const chitinRim = matRgb(0.44, 0.36, 0.3, 2, 0.08, 0.94);
-    const crimsonMark = matRgb(0.94, 0.14, 0.22, 2, 0.62, 1.38);
-    const venomGlow = matRgb(0.44, 1.0, 0.36, 2, 0.9, 1.28);
-    const silkMat = matRgb(0.84, 0.92, 1.0, 1, 0.35, 0.72);
-    const lungOff = isStrike ? Math.sin(strikeP * Math.PI) * 8 : isWindup ? -4 : 0;
-
-    // 1. Giant Bulbous Raised Egg-Abdomen + Segmented Dorsal Plates + Crimson Hourglass + Spinneret Silk
-    addEllipRot(buf, -15 + lungOff, 0, 16.5 + bob * 0.5, 19.8, 16.5, 16.0, furBody, yaw, 0, 0, 0, 0.85);
-    addEllipRot(buf, -14 + lungOff, 0, 21.8 + bob * 0.5, 13.4, 11.8, 9.8, furCrest, yaw, 0, 0, 0, 0.72);
-    for (let seg = -2; seg <= 1; seg++) {
-      addBoxRot(buf, -15 + seg * 5.2 + lungOff, 0, 29.5 + bob * 0.5 - Math.abs(seg) * 1.4, 1.6, 8.8 - Math.abs(seg) * 1.5, 1.4, chitinRim, yaw);
+    // Dusk Widow: a black-violet royal carapace, eight knife legs and a scarlet hourglass.
+    const shell = M(.22,.16,.32,7), plate = M(.45,.31,.53,7), edge = M(.70,.56,.68);
+    const underside = M(.14,.15,.22,7), silk = M(.68,.77,.88,1,.04,.72);
+    const ruby = M(.84,.12,.31,8,.18), eye = M(1,.63,.31,8,.62), fang = M(.82,.77,.65,6);
+    const lunge = impact * 11 - windAmount * 3;
+    const z = 17 + bob * .5;
+    E(-15+lunge,0,z+3,18,12,12,shell,.18);
+    E(-15+lunge,0,z+9,13.2,9.8,6.2,plate);
+    E(7+lunge,0,z-2,10,8,7,underside);
+    E(8+lunge,0,z+2,8.3,7.5,3.8,plate);
+    B(-6+lunge,0,z,1+lunge,0,z,3.8,4.1,shell);
+    for (let band = 0; band < 4; band++) {
+      const x = -26 + band * 7 + lunge, h = z + 11.5 - Math.abs(band-1.6)*1.4;
+      for (const side of [-1,1]) B(x,0,h,x+2.6,side*9,h-4,.55,.3,edge);
     }
-    addBoxRot(buf, -11.5 + lungOff, 0, 31.2 + bob * 0.5, 4.4, 2.4, 1.3, crimsonMark, yaw);
-    addBoxRot(buf, -18.0 + lungOff, 0, 30.6 + bob * 0.5, 3.4, 3.0, 1.3, crimsonMark, yaw);
-    addBoneRot(buf, -33 + lungOff, -2.4, 13.5, -38.5 + lungOff, -3.8, 10.5, 1.6, 0.6, legDark, yaw);
-    addBoneRot(buf, -33 + lungOff, 2.4, 13.5, -38.5 + lungOff, 3.8, 10.5, 1.6, 0.6, legDark, yaw);
-    addBoneRot(buf, -38 + lungOff, 0, 11.0, -45 + lungOff, Math.sin(elapsed * 5) * 3.5, 7.5, 0.8, 0.35, silkMat, yaw);
-
-    // Armored Cephalothorax Carapace + Pedicel Waist
-    addEllipRot(buf, 7.5 + lungOff, 0, 12.8 + bob * 0.5, 11.2, 10.0, 9.2, furCrest, yaw, 0, 0, 0, 0.68);
-    addEllipRot(buf, 8.5 + lungOff, 0, 19.0 + bob * 0.5, 6.4, 5.6, 3.4, chitinRim, yaw);
-    addBoneRot(buf, -3 + lungOff, 0, 13.5, 4 + lungOff, 0, 12.5, 4.8, 4.4, legDark, yaw);
-
-    // Paired Pedipalps + Chelicerae Fangs + Serrated Teeth + Venom Drip + 8 Gleaming Eyes!
-    const fangSpread = isWindup ? 2.6 : isStrike ? -1.4 : 0;
-    const fangEyeGlow = isWindup || isStrike ? matRgb(1.0, 0.24, 0.24, 2, 0.95, 1.38) : matRgb(1.0, 0.85, 0.65, 2, 0.78, 1.32);
-    addBoneRot(buf, 14 + lungOff, -6.4, 12.0, 20.5 + lungOff, -8.8 - fangSpread * 0.6, 10.2, 2.0, 1.3, furCrest, yaw, 0, 0, 0, 0.5);
-    addBoneRot(buf, 14 + lungOff, 6.4, 12.0, 20.5 + lungOff, 8.8 + fangSpread * 0.6, 10.2, 2.0, 1.3, furCrest, yaw, 0, 0, 0, 0.5);
-    addBoneRot(buf, 16 + lungOff, -3.4 - fangSpread * 0.4, 11.5, 23.0 + lungOff, -4.8 - fangSpread, 3.8, 2.5, 0.7, legDark, yaw);
-    addBoneRot(buf, 16 + lungOff, 3.4 + fangSpread * 0.4, 11.5, 23.0 + lungOff, 4.8 + fangSpread, 3.8, 2.5, 0.7, legDark, yaw);
-    addBoxRot(buf, 23.0 + lungOff, -4.8 - fangSpread, 3.4, 1.1, 1.1, 1.7, venomGlow, yaw);
-    addBoxRot(buf, 23.0 + lungOff, 4.8 + fangSpread, 3.4, 1.1, 1.1, 1.7, venomGlow, yaw);
-    for (const ey of [-4.2, -2.0, 2.0, 4.2]) {
-      addEllipRot(buf, 17.8 + lungOff, ey, 14.8 + bob * 0.5, 1.25, 1.25, 1.25, fangEyeGlow, yaw);
-      addEllipRot(buf, 16.6 + lungOff, ey * 0.8, 17.0 + bob * 0.5, 0.95, 0.95, 0.95, fangEyeGlow, yaw);
-    }
-
-    // 2. Eight Articulated 3-Segment 3D Tarantula Legs with Chitinous Knee Spurs!
-    const stepPhase = elapsed * (e.moving ? 9.8 : 3.2) + e.phase;
-    const baseAngles = [0.68, 0.24, -0.22, -0.68];
-    for (const side of [-1, 1]) {
+    T(-24+lunge,-4.5,z+13,-24+lunge,4.5,z+13,-16+lunge,0,z+15,ruby);
+    T(-9+lunge,-4.5,z+12.5,-9+lunge,4.5,z+12.5,-16+lunge,0,z+15,ruby);
+    for (const side of [-1,1]) {
       for (let i = 0; i < 4; i++) {
-        const ang = side * (Math.PI * 0.5 - baseAngles[i]);
-        const alt = (i + (side > 0 ? 1 : 0)) % 2 === 0 ? Math.PI : 0;
-        const swing = Math.sin(stepPhase + i * 0.85 + alt) * (e.moving ? 6.5 : 1.2);
-        const lift = isMovingOrStepping(e) ? Math.max(0, Math.cos(stepPhase + i * 0.85 + alt)) * 4.5 : 0;
-        const threatLift = i === 0 ? (isWindup ? 19 : isStrike ? 12 * (1 - strikeP) : isSpecial ? 15 : 0) : i === 1 && isSpecialWindup ? 13 : 0;
+        const rootX = 12-i*6+lunge;
+        const wave = Math.sin(gait + i*1.7 + side*1.5);
+        const step = wave*4*move + Math.sin(elapsed*2.1+i)*.35*(1-move);
+        const lift = (i === 0 ? 17*windAmount + 12*(1-progress)*strikeAmount : 0) + Math.max(0,wave)*move*3.1;
+        const kneeX = rootX + (1.5-i)*7 + step;
+        const kneeY = side * (23 + (i===1 || i===2 ? 3 : 0));
+        const toeX = rootX + (1.5-i)*13 + step;
+        B(rootX,side*6,z,kneeX,kneeY,27+lift,2.3,1.7,plate);
+        B(kneeX,kneeY,27+lift,toeX,side*(39+(i%2)*3),lift+1,1.65,.48,shell);
+        B(toeX,side*(39+(i%2)*3),lift+1,toeX+3,side*(41+(i%2)*3),.5+lift,.55,.08,fang);
+        B(kneeX,kneeY,27+lift,kneeX-2,side*(Math.abs(kneeY)+3),31+lift,1.0,.08,edge);
+      }
+      B(14+lunge,side*5.5,z-1,20+lunge,side*(10+windAmount*3),z-5,1.8,1.0,plate);
+      B(17+lunge,side*3.4,z,24+lunge,side*4.6,z-5,2.1,1.2,fang);
+      B(24+lunge,side*4.6,z-5,22+lunge,side*3.2,z-11,1.2,.08,fang);
+      for (let crown = 0; crown < 3; crown++) {
+        const cx=3+crown*4+lunge;
+        B(cx,side*5,z+5,cx-2,side*(8-crown),z+11+crown,1.2,.12,edge);
+      }
+      for (let n=0;n<4;n++) E(16.8+lunge-n*.9,side*(1.4+n*1.4),z+2.6+n*.8,.85,.85,.85,eye);
+      B(-31+lunge,side*2,z-4,-39+lunge,side*4,z-8,1.6,.6,shell);
+      B(-38+lunge,side*3.8,z-8,-46+lunge,side*(6+Math.sin(elapsed*2)),3,.38,.15,silk);
+    }
+    return;
+  }
 
-        const rootX = 9.5 - i * 4.2 + lungOff;
-        const rootY = side * (7.2 - i * 0.4);
-        const rootZ = 12.2 + bob * 0.4;
+  if (e.kind === 'warden_boss') {
+    // Malakor: long articulated plate, a royal mantle and a physical crescent halberd.
+    const steel=M(.61,.70,.78), dark=M(.15,.21,.29), trim=M(.87,.68,.34);
+    const cloak=M(.34,.055,.13,1), lining=M(.64,.13,.21,1), bone=M(.82,.80,.69,6), coal=M(1,.32,.13,8,.55);
+    const z=bob, sway=Math.sin(elapsed*3)*2;
+    for (const side of [-1,1]) {
+      T(-3,side*8.4,48+z,-5,0,47+z,-18,side*(11+sway),3,cloak);
+      T(-5,0,47+z,-18,side*(11+sway),3,-27,side*4+sway,8,lining);
+      const step = stride * side, lift=Math.max(0,Math.cos(gait+(side>0?0:Math.PI)))*move*3.4;
+      B(0,side*5,28+z,step*.45+1.5,side*5.5,15+lift*.4,2.9,2.5,dark);
+      E(step*.45+2.5,side*5.5,15+lift*.4,3.2,2.7,2.6,steel);
+      B(step*.45+1.5,side*5.5,14+lift*.4,step,side*5.8,3+lift,2.45,1.9,steel);
+      Q(step+2,side*5.8,2+lift,4.4,2.3,2,dark);
+      B(step+2,side*5.8,5+lift,step*.45+3,side*5.5,13+lift*.4,.5,.55,trim);
+      Q(0,side*4.9,28+z,3.5,2,6,steel,side*.13);
+    }
+    E(0,0,37+z,5.7,7,10,steel); E(-1,0,30+z,4.8,5.6,4.4,dark);
+    for (const side of [-1,1]) {
+      T(5,0,47+z,5.6,side*7.5,43+z,5.1,side*4,32+z,dark);
+      B(5.3,side*1,45+z,5.4,side*5.6,35+z,.52,.34,trim);
+      E(0,side*9,47+z,5.2,4.8,3.4,steel);
+      Q(0,side*10,45+z,4.5,4,1,dark);
+      T(-4,side*8,49+z,2,side*14.5,49+z,-6,side*15.5,54+z,steel);
+      B(-1,side*10,49+z,-3,side*14,57+z,1.25,.14,trim);
+    }
+    E(.5,0,56+z,4.1,3.8,5.3,steel); Q(4.1,0,55.8+z,1.0,3.0,.8,dark);
+    Q(4.9,0,56+z,.3,2.5,.28,coal); B(4.5,0,53+z,5.6,0,57+z,.65,.5,trim);
+    for (const side of [-1,1]) {
+      B(-1,side*3.1,60+z,-5,side*7,66+z,1.2,.6,trim);
+      B(-5,side*7,66+z,-10,side*7.8,68+z,.6,.08,bone);
+    }
+    T(-2,-1,61+z,-2,1,61+z,-17,Math.sin(elapsed*3.5)*3,67+z,cloak);
+    // Kite shield: open angles and an inlaid crest keep it from becoming a square slab.
+    const sx=8+windAmount*3, sy=-13, sz=32+z;
+    B(0,-9,45+z,5,-13,36+z,2.4,1.8,steel); B(5,-13,36+z,sx,sy,sz,1.7,1.4,dark);
+    T(sx,sy-7,sz+13,sx,sy+7,sz+13,sx+1,sy,sz-15,dark);
+    for (const side of [-1,1]) {
+      B(sx+1,sy,sz-15,sx,sy+side*7,sz+13,.7,.7,trim);
+      B(sx,sy,sz+14,sx,sy+side*7,sz+13,.65,.65,trim);
+      T(sx+1.2,sy,sz+8,sx+1.2,sy+side*4,sz+1,sx+1.2,sy,sz-8,steel);
+    }
+    E(sx+1.7,sy,sz+3,1,1.8,2.6,coal);
+    const a=weaponAngle(-.42,-2.15,1.1), attackLift=windAmount*11-strikeAmount*impact*8;
+    const hx=6+Math.cos(a)*6, hy=10+Math.sin(a)*6, hz=38+z+attackLift;
+    const tx=hx+Math.cos(a)*33, ty=hy+Math.sin(a)*33, tz=hz+13+windAmount*3-strikeAmount*22;
+    const ex=2+Math.cos(a-.6)*4,ey=12+Math.sin(a-.6)*3,ez=39+z+attackLift*.65;
+    B(0,9,45+z,ex,ey,ez,2.4,1.95,steel); B(ex,ey,ez,hx,hy,hz,1.9,1.6,dark);
+    B(hx-Math.cos(a)*12,hy-Math.sin(a)*12,hz-7,tx,ty,tz,1.0,.7,dark);
+    for (const side of [-1,1]) {
+      const px=-Math.sin(a)*side, py=Math.cos(a)*side;
+      T(tx,ty,tz-4,tx+px*9,ty+py*9,tz+1,tx+px*5,ty+py*5,tz+11,steel);
+      B(tx,ty,tz-4,tx+px*9,ty+py*9,tz+1,.45,.18,trim);
+    }
+    B(tx,ty,tz,tx+Math.cos(a)*7,ty+Math.sin(a)*7,tz+8,1.1,.1,bone);
+    E(5.9,0,41+z,.6,1.3,1.8,coal);
+    return;
+  }
 
-        const cA = Math.cos(ang);
-        const sA = Math.sin(ang);
-        const kneeX = rootX + cA * 17.5 + swing * 0.35;
-        const kneeY = rootY + sA * 17.5;
-        const kneeZ = 27.5 + threatLift * 0.72 + lift * 0.45;
-        const midX = kneeX + cA * 11.5 + swing * 0.72;
-        const midY = kneeY + sA * 11.5;
-        const midZ = 14.5 + threatLift * 0.85 + lift * 0.8;
-        const tarsX = kneeX + cA * 18.0 + swing;
-        const tarsY = kneeY + sA * 18.0;
-        const tarsZ = Math.max(0.8, threatLift + lift);
+  if (e.kind === 'lich_boss') {
+    // Sepulchral: narrow exposed ribs, a split funerary robe and restrained soul lamps.
+    const robe=M(.23,.20,.38,1), fold=M(.40,.30,.54,1), bone=M(.83,.84,.75,6);
+    const dark=M(.055,.075,.12), gold=M(.75,.59,.34), soul=M(.38,.89,.87,8,.55);
+    const h=8+Math.sin(elapsed*2.5)*2, rise=windAmount*9+specialAmount*5;
+    for (let s=0;s<8;s++) {
+      const a=s*Math.PI/4, flutter=Math.sin(elapsed*2.8+s)*2;
+      const x=Math.cos(a)*4, y=Math.sin(a)*6;
+      T(x,y,h+35,x+Math.cos(a+.7)*3,y+Math.sin(a+.7)*4,h+34,
+        x*2.7-4+flutter,y*2.4,h+Math.abs(Math.sin(a))*5,s%2?robe:fold);
+    }
+    B(-1.5,0,h+25,-1.5,0,h+47,1.3,1.0,bone);
+    for (let r=0;r<5;r++) for (const side of [-1,1]) {
+      const z=h+29+r*3, width=5.7-Math.abs(2-r)*.5;
+      B(-1,side*.8,z,3.5,side*width,z-1,.8,.65,bone);
+      B(3.5,side*width,z-1,5.2,side*1.3,z-2,.65,.35,bone);
+    }
+    E(3.4,0,h+36,2.1,2.0,2.7,soul);
+    E(-1,0,h+55,4.8,4.4,6.1,robe); E(2.1,0,h+54.5,3.7,3.5,4.6,bone);
+    Q(5.2,0,h+52.1,.8,2.2,1.0,bone);
+    for (const side of [-1,1]) {
+      E(5.2,side*1.8,h+55.3,.75,1.1,1.0,dark); E(5.7,side*1.8,h+55.3,.32,.5,.4,soul);
+      B(1,side*3,h+59,-2,side*6,h+66,1,.45,gold);
+      B(-2,side*6,h+66,-7,side*9,h+71,.45,.07,bone);
+      B(0,side*7,h+45,2,side*12,h+40+rise*.6,1.45,1.1,bone);
+      B(2,side*12,h+40+rise*.6,6,side*12,h+37+rise,1.1,.8,bone);
+      E(0,side*7.5,h+46,3.4,3.1,2.6,gold);
+      for (let digit=0;digit<3;digit++) B(6,side*12,h+37+rise,10,side*(11+digit),h+39+rise, .4,.12,bone);
+    }
+    ring(-4,0,h+54,16,17,gold,20,elapsed*.12,.35);
+    for (let n=0;n<5;n++) {
+      const a=n*Math.PI*2/5+elapsed*.12;
+      E(-4,Math.cos(a)*16,h+54+Math.sin(a)*17,.7,.7,.7,soul);
+    }
+    // A tall skeletal lantern staff, with open bars around its little flame.
+    B(9,12,h+4,10,12,h+70,.8,.55,gold);
+    E(10,12,h+64,1.5,1.5,2.4,soul);
+    for (const side of [-1,1]) {
+      B(10,12+side*3,h+59,10,12+side*3,h+69,.35,.35,bone);
+      B(10,12,h+59,10,12+side*3,h+61,.4,.3,gold);
+      B(10,12+side*3,h+69,10,12,h+72,.35,.12,gold);
+    }
+    for (let n=0;n<3;n++) {
+      const a=elapsed*.85+n*Math.PI*2/3, r=special?30:25;
+      const x=Math.cos(a)*r,y=Math.sin(a)*r,z=h+29+Math.sin(a*2)*5;
+      E(x,y,z,2.7,2.4,3,bone); Q(x+2.1,y,z-1.2,.8,1.3,.7,bone);
+      for (const side of [-1,1]) E(x+2.3,y+side*.9,z+.4,.45,.4,.45,soul);
+      B(x,y,z-2,x-2,y,z-7,.22,.13,gold);
+    }
+    return;
+  }
 
-        addBoneRot(buf, rootX, rootY, rootZ, kneeX, kneeY, kneeZ, 3.2, 2.6, furCrest, yaw, 0, 0, 0, 0.68);
-        addBoneRot(buf, kneeX, kneeY, kneeZ, kneeX + cA * 2.5, kneeY + sA * 2.5, kneeZ + 4.0, 1.3, 0.4, chitinRim, yaw);
-        addBoneRot(buf, kneeX, kneeY, kneeZ, midX, midY, midZ, 2.5, 1.8, furBody, yaw, 0, 0, 0, 0.62);
-        addBoneRot(buf, midX, midY, midZ, tarsX, tarsY, tarsZ, 1.75, 1.0, legDark, yaw, 0, 0, 0, 0.52);
+  if (e.kind === 'golem_boss') {
+    // Gorrath: a living megalith with separated joint stones and sharp mineral growths.
+    const stone=M(.34,.42,.47,3), light=M(.53,.61,.61,3), dark=M(.14,.21,.25,3);
+    const bronze=M(.54,.44,.26), moss=M(.24,.42,.27,5), core=M(.30,.83,.83,8,.44);
+    const z=bob-(special?impact*5:0);
+    for (const side of [-1,1]) {
+      const step=stride*side;
+      Q(step+2,side*9,2.4,6,4.1,2.4,dark);
+      B(step,side*9,6,step*.4,side*8,18,3.2,3.9,stone);
+      E(step*.4,side*8,19,4.1,4,3.2,bronze);
+      B(step*.4,side*8,22,0,side*7.2,31+z,3.4,3.8,light);
+      B(step*.4,side*8,20,0,side*7.2,32+z,.6,.6,core);
+    }
+    Q(0,0,32+z,6.6,9.7,5,dark,.1);
+    Q(-1,0,42+z,7.5,10.6,4.3,stone,-.08);
+    Q(0,0,50+z,9.1,13.5,5.5,light,.12);
+    E(8.5,0,46+z,2.7,3.4,4,core);
+    for (const side of [-1,1]) {
+      B(8,side*3,42+z,8,side*10,50+z,.5,.5,bronze);
+      const lift=lerp(windAmount*(charge?27:side>0?18:0),lerp(specialAmount>0?25:side>0?18:0,specialAmount>0?-17:side>0?-10:0,progress*progress),strikeAmount);
+      const hx=6+(attack?9*impact:0),hy=side*23,hz=28+z+lift;
+      E(-1,side*16,52+z,7.4,6.5,5.9,stone);
+      B(-1,side*17,49+z,2,side*21,39+z+lift*.5,3.9,3.0,light);
+      E(2,side*21,39+z+lift*.5,3,3,3,core);
+      B(2,side*21,36+z+lift*.5,hx,hy,hz+3,3.1,4.3,stone);
+      Q(hx,hy,hz,5.6,5.3,5,dark,.17*side);
+      for (let digit=0;digit<3;digit++) Q(hx+5.2,hy-3+digit*3,hz-1,1.3,1.1,2.5,light);
+      crystal(-4,side*15,57+z,3.0,12+(phase-1)*2,core);
+      crystal(-6,side*20,53+z,2.0,8,bronze);
+      for (let vine=0;vine<3;vine++) B(-5-vine,side*(13+vine),54+z,-3,side*(16+vine),43-vine*3+z,.55,.18,moss);
+    }
+    Q(1,0,62+z,5.6,5.5,4.9,stone,-.07); Q(3,0,65+z,5.4,6,1.4,dark);
+    for (const side of [-1,1]) Q(6.4,side*2.7,62.7+z,.6,1.5,.6,core);
+    Q(6,0,59+z,1,2.3,.6,bronze);
+    for (let s=0;s<3;s++) { Q(7.2,-4,36+s*6+z,1.1,3.5,.55,bronze,.1); Q(4,8,37+s*5+z,3.4,1,.55,dark,-.1); }
+    crystal(-7,0,55+z,3.4,17,light);
+    return;
+  }
+
+  if (e.kind === 'dragon') {
+    // Vaelgorath: a lean crowned wyrm, long jointed hind legs and broad wine-red wings.
+    const scale=M(.24,.20,.29,7), ridge=M(.51,.37,.38,7), horn=M(.85,.74,.54,6);
+    const wing=M(.33,.065,.15,1), wingLight=M(.48,.12,.20,1), scute=M(.55,.42,.30,7);
+    const flame=M(1,.41,.12,8,.58), eye=M(1,.76,.22,8,.68);
+    const lunge=impact*10-windAmount*4, tw=Math.sin(elapsed*2)*7;
+    const tailMid=Math.sin(elapsed*2-.55)*7, tailEnd=Math.sin(elapsed*2-1.2)*7;
+    const flap=Math.sin(elapsed*2.4)*6+windAmount*12+specialAmount*impact*14;
+    B(-12+lunge,0,22+bob,-31+lunge,tw*.4,17+bob,8,5,scale);
+    B(-31+lunge,tw*.4,17+bob,-52+lunge,tailMid,14+bob,5,2.6,scale);
+    B(-52+lunge,tailMid,14+bob,-74+lunge,tailEnd,19+bob,2.6,.4,ridge);
+    for (const side of [-1,1]) T(-65+lunge,tailEnd,17+bob,-74+lunge,tailEnd,19+bob,-69+lunge,tailEnd+side*5.5,22+bob,horn);
+    E(0+lunge,0,25+bob,18.5,10.1,11.5,scale);
+    E(12+lunge,0,28+bob,9.1,9.2,12,ridge);
+    for (let r=0;r<7;r++) {
+      const x=14-r*9+lunge, z=37-r*2.8+bob;
+      T(x-3,0,z,x+3,0,z,x-5,0,z+8,horn);
+      E(13-r*4+lunge,0,16+bob,2.7,7-r*.3,1.7,scute);
+    }
+    for (const side of [-1,1]) {
+      const fstep=stride*side, lift=Math.max(0,Math.cos(gait+(side>0?0:Math.PI)))*move*3;
+      B(11+lunge,side*7,28+bob,16+lunge+fstep*.4,side*10,12+lift*.5,3.5,2.1,ridge);
+      B(16+lunge+fstep*.4,side*10,12+lift*.5,14+lunge+fstep,side*14,2.4+lift,2.1,1.5,scale);
+      B(-10+lunge,side*7,22+bob,-19+lunge-fstep*.4,side*11,13,5,3.4,ridge);
+      B(-19+lunge-fstep*.4,side*11,13,-12+lunge-fstep,side*15,3,3.2,1.9,scale);
+      for (let toe=-1;toe<=1;toe++) {
+        B(14+lunge+fstep,side*14+toe*1.8,2.5+lift,21+lunge+fstep,side*14+toe*2.3,.5+lift,.8,.1,horn);
+        B(-12+lunge-fstep,side*15+toe*2,2.3,-5+lunge-fstep,side*15+toe*2.5,.5,.9,.1,horn);
+      }
+      const delayedFlap=Math.sin(elapsed*2.4-.55+side*.14)*6+windAmount*12+specialAmount*impact*14;
+      const root=[2+lunge,side*8,34+bob], elbow=[13+lunge,side*29,50+flap*.5];
+      B(...root,...elbow,2.8,1.7,ridge);
+      B(...elbow,19+lunge,side*32,57+flap*.5,1.4,.08,horn);
+      const tips=[[-4+lunge,side*68,55+delayedFlap],[-18+lunge,side*59,42+delayedFlap*.8],[-29+lunge,side*44,28+delayedFlap*.4],[-24+lunge,side*25,23+delayedFlap*.2]];
+      for (let n=0;n<tips.length;n++) {
+        B(...elbow,...tips[n],1.55-n*.25,.22,horn);
+        if (n===0) T(...root,...elbow,...tips[n],wingLight);
+        else T(...root,...tips[n-1],...tips[n],n%2?wing:wingLight);
+        if (n>0) B(...tips[n-1],...tips[n],.45,.35,ridge);
       }
     }
-  } else if (e.kind === 'warden_boss') {
-    // BOSS 1: HIGH WARDEN MALAKOR — Towering Fluted Plate Warden + Engraved Chest Rune + Spiked Pauldrons & Studded Shield!
-    const steel = flash ? matRgb(1, 1, 1, 2, 0.85) : isSpecialWindup ? matRgb(1.0, 0.48, 0.22, 2, 0.15, 1.1) : isWindup ? matRgb(0.95, 0.62, 0.3, 2, 0.1, 1.08) : matRgb(0.8, 0.86, 0.94, 2, 0, 1.08);
-    const darkPlate = matRgb(0.22, 0.28, 0.38, 2, 0, 0.94);
-    const hornBone = matRgb(0.96, 0.98, 1.0, 6, 0, 0.84);
-    const runeGlow = matRgb(1.0, 0.34, 0.18, 2, 0.92, 1.4);
-    const goldRivet = matRgb(1.0, 0.82, 0.28, 2, 0.35, 1.25);
-    const cloak = matRgb(0.52, 0.08, 0.14, 1, 0, 0.92);
-
-    // Dual-Fold Layered War Cloak Swirling Behind (-X)
-    const cloakWag = Math.sin(elapsed * 4.5) * 3.8 + (isSpecial ? 7.5 : 0);
-    addTriRot(buf, -4, -8.5, 32 + bob, -4, 0.5, 32 + bob, -22, -4 + cloakWag, 3.5, cloak, yaw);
-    addTriRot(buf, -4, -0.5, 32 + bob, -4, 8.5, 32 + bob, -22, 4 + cloakWag, 3.5, cloak, yaw);
-
-    // Articulated Heavy Greaves + Spiked Knee Poleyns + Tassets
-    addBoneRot(buf, 0, -5.2, 16 + bob, stride * 0.5, -5.4, 8.5, 3.4, 2.8, darkPlate, yaw);
-    addEllipRot(buf, stride * 0.5 + 1.6, -5.4, 8.5, 2.6, 2.5, 2.5, goldRivet, yaw);
-    addBoneRot(buf, stride * 0.5, -5.4, 8.5, stride, -5.5, 1.2, 2.8, 2.4, darkPlate, yaw);
-
-    addBoneRot(buf, 0, 5.2, 16 + bob, -stride * 0.5, 5.4, 8.5, 3.4, 2.8, steel, yaw);
-    addEllipRot(buf, -stride * 0.5 + 1.6, 5.4, 8.5, 2.6, 2.5, 2.5, goldRivet, yaw);
-    addBoneRot(buf, -stride * 0.5, 5.4, 8.5, -stride, 5.5, 1.2, 2.8, 2.4, steel, yaw);
-
-    // Fluted Cuirass + Glowing Chest Rune + Fauld Skirt + Spiked Crown Pauldrons
-    addBoxRot(buf, 0, 0, 25 + bob, 6.6, 9.4, 9.6, darkPlate, yaw);
-    addBoxRot(buf, 5.4, 0, 26.2 + bob, 1.8, 2.8, 4.8, runeGlow, yaw);
-    addBoxRot(buf, 0.2, 0, 18.2 + bob, 6.8, 9.6, 1.6, steel, yaw);
-    addBoxRot(buf, 0.2, -5.8, 14.5 + bob, 4.6, 2.6, 3.4, darkPlate, yaw, 0, 0, 0, 0.2);
-    addBoxRot(buf, 0.2, 5.8, 14.5 + bob, 4.6, 2.6, 3.4, darkPlate, yaw, 0, 0, 0, -0.2);
-    addEllipRot(buf, 0.5, -11.2, 31.8 + bob, 5.8, 5.4, 4.8, steel, yaw);
-    addEllipRot(buf, 0.5, -12.2, 28.8 + bob, 4.5, 4.0, 2.8, darkPlate, yaw);
-    addBoneRot(buf, 0.5, -12, 34.5 + bob, -1.8, -17, 40.5 + bob, 1.6, 0.4, hornBone, yaw);
-    addEllipRot(buf, 0.5, 11.2, 31.8 + bob, 5.8, 5.4, 4.8, steel, yaw);
-    addEllipRot(buf, 0.5, 12.2, 28.8 + bob, 4.5, 4.0, 2.8, darkPlate, yaw);
-    addBoneRot(buf, 0.5, 12, 34.5 + bob, -1.8, 17, 40.5 + bob, 1.6, 0.4, hornBone, yaw);
-
-    // Dread Horned Great-Helm + Crown Spikes + Glowing Visor Grate
-    addEllipRot(buf, 0.8, 0, 39.5 + bob, 5.6, 5.2, 6.0, steel, yaw);
-    addBoxRot(buf, 0.4, 0, 45.4 + bob, 4.4, 1.3, 2.0, goldRivet, yaw);
-    addBoneRot(buf, 0.8, -4.5, 42.5 + bob, -2.0, -14.0, 53 + bob, 2.4, 0.5, hornBone, yaw);
-    addBoneRot(buf, 0.8, 4.5, 42.5 + bob, -2.0, 14.0, 53 + bob, 2.4, 0.5, hornBone, yaw);
-    addBoxRot(buf, 6.0, 0, 39.6 + bob, 1.1, 3.6, 1.25, runeGlow, yaw);
-
-    // Left Arm + Studded Tower Shield with Central Skull Boss & Corner Gems
-    const shF = isWindup ? 3.5 : isStrike ? -2.0 : 0;
-    addBoneRot(buf, 1, -10.5, 29 + bob, 7.2 + shF, -11.8, 22 + bob, 2.6, 2.1, steel, yaw);
-    addBoxRot(buf, 8.6 + shF, -13.4, 22 + bob, 1.9, 7.8, 11.6, darkPlate, yaw, 0, 0, 0, 0.35);
-    addBoxRot(buf, 9.2 + shF, -13.7, 22 + bob, 1.5, 6.6, 10.2, steel, yaw, 0, 0, 0, 0.35);
-    addEllipRot(buf, 10.4 + shF, -14.2, 22.5 + bob, 1.8, 2.6, 2.8, runeGlow, yaw);
-    addBoxRot(buf, 9.8 + shF, -17.5, 29.0 + bob, 1.0, 1.0, 1.2, goldRivet, yaw);
-    addBoxRot(buf, 9.8 + shF, -10.0, 29.0 + bob, 1.0, 1.0, 1.2, goldRivet, yaw);
-
-    // Right Arm + Executioner Double-Crescent Great-Halberd!
-    const axeYaw = isSpecial ? -1.8 + strikeP * Math.PI * 2.4 : isWindup ? -2.1 : isStrike ? lerp(-2.1, 1.1, strikeP) : -0.6;
-    const axeZ = isWindup ? 15 : isStrike ? lerp(14, -10, strikeP) : 4;
-    const hX = 6 + Math.cos(axeYaw) * 6;
-    const hY = 10 + Math.sin(axeYaw) * 6;
-    const hZ = 25 + bob + axeZ * 0.4;
-    const tipX = hX + Math.cos(axeYaw) * 28;
-    const tipY = hY + Math.sin(axeYaw) * 28;
-    const tipZ = hZ + axeZ + 9.0;
-
-    addBoneRot(buf, 1, 10.5, 29 + bob, hX, hY, hZ, 2.6, 2.1, steel, yaw);
-    addBoneRot(buf, hX - Math.cos(axeYaw) * 8, hY - Math.sin(axeYaw) * 8, hZ - 5.5, tipX, tipY, tipZ, 1.35, 1.15, matRgb(0.58, 0.42, 0.25, 1, 0, 0.85), yaw);
-    const bladeMat = isWindup || isSpecial ? matRgb(1.0, 0.42, 0.22, 2, 0.8, 1.18) : matRgb(0.96, 0.98, 1.0, 2, 0.2, 1.14);
-    addBoxRot(buf, lerp(hX, tipX, 0.85), lerp(hY, tipY, 0.85), lerp(hZ, tipZ, 0.85), 6.6, 2.4, 8.2, bladeMat, yaw, 0, 0, 0, axeYaw);
-    addBoneRot(buf, tipX, tipY, tipZ, tipX + Math.cos(axeYaw) * 5.5, tipY + Math.sin(axeYaw) * 5.5, tipZ + 2.8, 1.5, 0.4, matRgb(1, 0.85, 0.4, 2, 0.5, 0.75), yaw);
-  } else if (e.kind === 'lich_boss') {
-    // BOSS 4: LORD SEPULCHRAL, CINDERBONE LICH — Floating Shroud + Spiked Crown + Orb-Caged Lantern Staff + Phylacteries!
-    const hoverZ = 8 + Math.sin(elapsed * 2.8 + e.phase) * 3.8;
-    const shroud = flash ? matRgb(1, 1, 1, 1, 0.75) : isSpecialWindup ? matRgb(0.68, 0.48, 0.98, 1, 0.1, 0.96) : matRgb(0.24, 0.2, 0.56, 1, 0, 0.94);
-    const bone = flash ? matRgb(1, 1, 1, 6, 0.85) : matRgb(0.94, 0.96, 1.0, 6, 0, 0.88);
-    const flame = isSpecialWindup || isSpecial ? matRgb(0.42, 0.94, 1.0, 2, 0.96, 1.42) : matRgb(0.78, 0.54, 1.0, 2, 0.92, 1.36);
-    const goldBone = matRgb(0.95, 0.78, 0.34, 2, 0.28, 1.24);
-    const chainMat = matRgb(0.72, 0.82, 0.95, 2, 0.25, 0.72);
-
-    // Floating Robe Cone, Deep Hood & 5 Undulating Shroud Tatters
-    addBoneRot(buf, 0, 0, hoverZ + 18, 0, 0, hoverZ + 3.5, 6.2, 12.2, shroud, yaw);
-    addEllipRot(buf, -1.6, 0, hoverZ + 37.5, 6.8, 6.4, 7.0, shroud, yaw);
-    const tw = Math.sin(elapsed * 3.5) * 2.2;
-    addTriRot(buf, 0, -8, hoverZ + 22, 0, 8, hoverZ + 22, -15 - (isSpecial ? 5 : 0), tw, hoverZ - 1, shroud, yaw);
-    addTriRot(buf, -3, -7, hoverZ + 24, 4, -8, hoverZ + 22, -2, -16 - (isSpecial ? 4 : 0), hoverZ - 2, shroud, yaw);
-    addTriRot(buf, -3, 7, hoverZ + 24, 4, 8, hoverZ + 22, -2, 16 + (isSpecial ? 4 : 0), hoverZ - 2, shroud, yaw);
-
-    // Open Vertebral Spine + 4 Pairs of Curved Ivory Ribs + Blazing Soul-Heart Phylactery
-    addBoneRot(buf, -1.5, 0, hoverZ + 12, -1.0, 0, hoverZ + 31, 1.9, 1.6, bone, yaw);
-    for (let r = 0; r < 4; r++) {
-      const rz = hoverZ + 14 + r * 3.4;
-      const rw = 6.2 - r * 0.4;
-      addBoneRot(buf, -1.0, -1.2, rz, 3.6, -rw, rz - 0.5, 1.15, 0.8, bone, yaw);
-      addBoneRot(buf, -1.0, 1.2, rz, 3.6, rw, rz - 0.5, 1.15, 0.8, bone, yaw);
+    const reach=-windAmount*3+impact*7+Math.sin(elapsed*2-.6)*.6;
+    B(13+lunge,0,32+bob,21+lunge,0,43+bob,6.8,4.6,scale);
+    B(21+lunge,0,43+bob,30+lunge+reach,0,49+bob,4.6,4,ridge);
+    E(34+lunge+reach,0,49+bob,7.6,4.9,5,ridge);
+    B(36+lunge+reach,0,48+bob,47+lunge+reach,0,46.6+bob,3.6,2.1,scale);
+    const jaw=windAmount*4+specialAmount*2;
+    B(33+lunge+reach,0,45+bob,46+lunge+reach,0,43.5+bob-jaw,2.5,1.6,ridge);
+    for (const side of [-1,1]) {
+      B(29+lunge+reach,side*3,52+bob,20+lunge+reach,side*7,61+bob,2.1,.8,horn);
+      B(20+lunge+reach,side*7,61+bob,9+lunge+reach,side*10,63+bob,.8,.08,horn);
+      E(37+lunge+reach,side*4.2,50.5+bob,1.25,.65,.7,eye);
+      B(36+lunge+reach,side*4.3,52.4+bob,41+lunge+reach,side*3.2,51.3+bob,.7,.1,horn);
+      for (let tooth=0;tooth<3;tooth++) B(40+tooth*2.3+lunge+reach,side*1.9,45.7+bob,40+tooth*2.3+lunge+reach,side*1.9,43.8+bob,.45,.06,horn);
+      for (let gill=0;gill<3;gill++) B(22+gill*3+lunge,side*3.4,46+gill+bob,17+gill*3+lunge,side*5.3,44+gill+bob,.65,.12,scute);
     }
-    addEllipRot(buf, 2.8, 0, hoverZ + 20, 3.8, 3.8, 4.0, flame, yaw);
+    if (wind||special) E(42+lunge+reach,0,44+bob-jaw*.4,3,1.7,1.5,flame);
+    return;
+  }
 
-    // Spiked Bone Shoulder Mantle + 5-Spire Golden Lich Crown + Floating Runic Halo
-    addEllipRot(buf, 0, -10.0, hoverZ + 29, 5.1, 4.4, 4.0, bone, yaw);
-    addEllipRot(buf, 0, 10.0, hoverZ + 29, 5.1, 4.4, 4.0, bone, yaw);
-    addBoneRot(buf, 0, -10.8, hoverZ + 30, -2, -17.5, hoverZ + 42, 2.1, 0.5, bone, yaw);
-    addBoneRot(buf, 0, 10.8, hoverZ + 30, -2, 17.5, hoverZ + 42, 2.1, 0.5, bone, yaw);
-
-    addEllipRot(buf, 0.6, 0, hoverZ + 37.5, 5.0, 4.6, 5.4, bone, yaw);
-    addBoxRot(buf, 3.2, 0, hoverZ + 33.4, 2.2, 2.6, 1.3, bone, yaw);
-    addBoxRot(buf, 0.8, 0, hoverZ + 41.8, 5.0, 5.0, 1.2, goldBone, yaw);
-    for (const cAng of [-1.2, -0.6, 0, 0.6, 1.2]) {
-      addBoneRot(buf, 0.5, Math.sin(cAng) * 3.6, hoverZ + 42, -1.5, Math.sin(cAng) * 7.8, hoverZ + 52 + (cAng === 0 ? 3 : 0), 1.4, 0.35, goldBone, yaw);
-    }
-    addBoxRot(buf, 5.2, -1.8, hoverZ + 37.5, 1.1, 1.2, 1.2, flame, yaw);
-    addBoxRot(buf, 5.2, 1.8, hoverZ + 37.5, 1.1, 1.2, 1.2, flame, yaw);
-
-    for (let hi = 0; hi < 7; hi++) {
-      const ha = -1.5 + hi * 0.5 + Math.sin(elapsed * 2) * 0.1;
-      addEllipRot(buf, -4.8, Math.sin(ha) * 11.2, hoverZ + 38 + Math.cos(ha) * 11.2, 1.2, 1.2, 1.2, flame, yaw);
-    }
-
-    // Skeletal Arms + Hanging Soul Chain + Caged Skull-Lantern Staff
-    const sLift = isWindup ? 12 : isSpecial ? 8 : 0;
-    addBoneRot(buf, 1, -9, hoverZ + 27, 8, -11 - (isSpecial ? 6 : 0), hoverZ + 23 + sLift * 0.6, 1.9, 1.3, bone, yaw);
-    addEllipRot(buf, 9, -11.5 - (isSpecial ? 6 : 0), hoverZ + 23 + sLift * 0.6, 3.6, 3.6, 3.6, flame, yaw);
-
-    const rHandX = 7 + (isStrike ? strikeP * 7 : 0);
-    const rHandY = 10 + (isSpecial ? 6 : 0);
-    const rHandZ = hoverZ + 24 + sLift * 0.5;
-    addBoneRot(buf, 1, 9, hoverZ + 27, rHandX, rHandY, rHandZ, 1.9, 1.3, bone, yaw);
-    addBoneRot(buf, rHandX - 1, rHandY, rHandZ - 14, rHandX + 3, rHandY + 1, rHandZ + 17, 1.35, 1.0, chainMat, yaw);
-    addBoneRot(buf, rHandX + 3, rHandY + 1, rHandZ + 17, rHandX + 5, rHandY + 3, rHandZ + 8, 0.7, 0.5, chainMat, yaw);
-    addEllipRot(buf, rHandX + 3.2, rHandY + 1.1, rHandZ + 18.5, 2.8, 2.8, 2.8, bone, yaw);
-    addEllipRot(buf, rHandX + 3.6, rHandY + 1.3, rHandZ + 22.0, 3.8, 3.8, 3.8, flame, yaw);
-
-    // 3 Orbiting 3D Ghostly Skull Phylacteries with glowing eyes & ember trail
-    const orbRad = isSpecial ? 32 : 24;
-    for (let sIdx = 0; sIdx < 3; sIdx++) {
-      const oa = elapsed * 2.5 + (sIdx * Math.PI * 2) / 3;
-      const sx = Math.cos(oa) * orbRad;
-      const sy = Math.sin(oa) * orbRad;
-      const sz = hoverZ + 26 + Math.sin(oa * 2 + elapsed * 3) * 5.5;
-      buf.addEllipsoid(sx, sy, sz, 3.7, 3.5, 3.7, bone);
-      buf.addEllipsoid(sx + 2.3, sy - 1.1, sz + 0.4, 1.0, 1.0, 1.0, flame);
-      buf.addEllipsoid(sx + 2.3, sy + 1.1, sz + 0.4, 1.0, 1.0, 1.0, flame);
-      buf.addEllipsoid(sx - Math.sin(oa) * 4.5, sy + Math.cos(oa) * 4.5, sz - 1.2, 2.0, 2.0, 2.0, flame);
-    }
-  } else if (e.kind === 'golem_boss') {
-    // BOSS 5: IRONHIDE COLOSSUS GORRATH — Cragstone Titan + Magma Crystal Spires + Mossy Crags + Studded Boulder Gauntlets!
-    const stoneDark = flash ? matRgb(1, 1, 1, 3, 0.8) : matRgb(0.24, 0.28, 0.34, 3, 0, 1.12);
-    const stoneMid = flash ? matRgb(1, 1, 1, 3, 0.8) : isSpecialWindup ? matRgb(0.75, 0.38, 0.14, 3, 0.12, 1.14) : matRgb(0.54, 0.6, 0.68, 3, 0, 1.1);
-    const moss = matRgb(0.3, 0.68, 0.24, 5, 0, 0.86);
-    const ironBand = matRgb(0.72, 0.78, 0.86, 2, 0.12, 0.92);
-    const magma = isSpecialWindup || isSpecial ? matRgb(1.0, 0.34, 0.08, 2, 0.96, 1.42) : isWindup ? matRgb(1.0, 0.62, 0.18, 2, 0.9, 1.38) : matRgb(0.36, 0.88, 1.0, 2, 0.84, 1.34);
-    const slamDrop = isSpecial ? Math.sin(strikeP * Math.PI) * 5.5 : 0;
-
-    // Massive Piston Stone Legs with Iron Brace Rings
-    addBoneRot(buf, 0, -7.5, 16 + bob - slamDrop * 0.3, stride * 0.45, -8.2, 8.5, 5.0, 4.4, stoneDark, yaw);
-    addEllipRot(buf, stride * 0.45 + 1, -8.2, 8.5, 4.6, 4.6, 2.4, ironBand, yaw);
-    addBoneRot(buf, stride * 0.45, -8.2, 8.5, stride, -8.5, 1.5, 4.6, 4.0, stoneMid, yaw);
-
-    addBoneRot(buf, 0, 7.5, 16 + bob - slamDrop * 0.3, -stride * 0.45, 8.2, 8.5, 5.0, 4.4, stoneMid, yaw);
-    addEllipRot(buf, -stride * 0.45 + 1, 8.2, 8.5, 4.6, 4.6, 2.4, ironBand, yaw);
-    addBoneRot(buf, -stride * 0.45, 8.2, 8.5, -stride, 8.5, 1.5, 4.6, 4.0, stoneDark, yaw);
-
-    // Layered Cragstone Torso Slabs + Geothermal Crystal Spires + Glowing Magma Fissure Cross
-    addBoxRot(buf, 0, 0, 27 + bob - slamDrop, 10.8, 14.0, 12.6, stoneDark, yaw);
-    addBoxRot(buf, 0, 0, 32 + bob - slamDrop, 9.4, 12.4, 6.4, stoneMid, yaw, 0, 0, 0, 0.14);
-    addBoxRot(buf, 8.6, 0, 27 + bob - slamDrop, 3.6, 3.2, 10.6, magma, yaw);
-    addBoxRot(buf, 8.6, 0, 28 + bob - slamDrop, 3.6, 9.8, 2.6, magma, yaw);
-    addBoxRot(buf, 7.5, -4.5, 31 + bob - slamDrop, 2.8, 1.8, 5.2, magma, yaw, 0, 0, 0, 0.45);
-    addBoxRot(buf, 7.5, 4.5, 31 + bob - slamDrop, 2.8, 1.8, 5.2, magma, yaw, 0, 0, 0, -0.45);
-    addEllipRot(buf, 0, -15.8, 35.5 + bob - slamDrop, 8.2, 7.8, 7.2, stoneMid, yaw);
-    addEllipRot(buf, 0, 15.8, 35.5 + bob - slamDrop, 8.2, 7.8, 7.2, stoneMid, yaw);
-    addEllipRot(buf, 0.5, -15.8, 41.5 + bob - slamDrop, 7.2, 6.8, 3.2, moss, yaw);
-    addEllipRot(buf, 0.5, 15.8, 41.5 + bob - slamDrop, 7.2, 6.8, 3.2, moss, yaw);
-    // Glowing Crag Crystal Formations Protruding from Shoulders & Back!
-    addBoneRot(buf, -2, -14, 42 + bob - slamDrop, -6, -19, 54 + bob - slamDrop, 2.6, 0.7, magma, yaw);
-    addBoneRot(buf, -2, 14, 42 + bob - slamDrop, -6, 19, 54 + bob - slamDrop, 2.6, 0.7, magma, yaw);
-    addBoneRot(buf, -6, 0, 38 + bob - slamDrop, -11, 0, 52 + bob - slamDrop, 3.0, 0.9, magma, yaw);
-
-    // Anvil Granite Head + Jutting Brow + Blazing Furnace Slit
-    addBoxRot(buf, 2, 0, 42.5 + bob - slamDrop, 5.8, 6.0, 5.2, stoneMid, yaw);
-    addBoxRot(buf, 3.8, 0, 46.2 + bob - slamDrop, 5.0, 6.4, 1.8, stoneDark, yaw);
-    addBoxRot(buf, 7.5, 0, 42.4 + bob - slamDrop, 1.2, 4.4, 1.6, magma, yaw);
-
-    // Colossal Iron-Banded & Magma-Knuckled Boulder Gauntlets
-    let lx = 5, ly = -17, lz = 17 + bob + stride * 0.4;
-    let rx = 5, ry = 17, rz = 17 + bob - stride * 0.4;
-    if (isSpecialWindup) {
-      lx = 4; ly = -11; lz = 54 + bob;
-      rx = 4; ry = 11; rz = 54 + bob;
-    } else if (isSpecial) {
-      const smashZ = lerp(52, 4, Math.min(1, strikeP * 1.45));
-      lx = 13; ly = -11; lz = smashZ;
-      rx = 13; ry = 11; rz = smashZ;
-    } else if (isWindup) {
-      rx = 6; ry = 15; rz = 44 + bob;
-    } else if (isStrike) {
-      rx = 16; ry = 11; rz = lerp(42, 11, strikeP);
-    }
-    addBoneRot(buf, 0, -15, 34 + bob - slamDrop, lx, ly, lz, 4.8, 5.8, stoneMid, yaw);
-    addBoneRot(buf, 0, 15, 34 + bob - slamDrop, rx, ry, rz, 4.8, 5.8, stoneMid, yaw);
-    addEllipRot(buf, lx, ly, lz, 6.6, 6.4, 6.2, stoneDark, yaw);
-    addEllipRot(buf, rx, ry, rz, 6.6, 6.4, 6.2, stoneDark, yaw);
-    addBoxRot(buf, lx, ly, lz + 1.5, 7.0, 6.7, 1.5, ironBand, yaw);
-    addBoxRot(buf, rx, ry, rz + 1.5, 7.0, 6.7, 1.5, ironBand, yaw);
-    addEllipRot(buf, lx + 4.5, ly, lz - 1, 2.2, 2.8, 2.2, magma, yaw);
-    addEllipRot(buf, rx + 4.5, ry, rz - 1, 2.2, 2.8, 2.2, magma, yaw);
-  } else if (e.kind === 'dragon') {
-    // BOSS 2: VAELGORATH, 1,000-YR ASHEN WYRM — Reptilian Scales, Dorsal Crest, Wing Hooks, Ribs & Molten Throat!
-    const scaleDark = flash ? matRgb(1, 1, 1, 7, 0.8) : isSpecialWindup ? matRgb(0.75, 0.14, 0.12, 7, 0.1, 1.12) : isWindup ? matRgb(0.86, 0.44, 0.16, 7, 0.08, 1.1) : matRgb(0.28, 0.32, 0.42, 7, 0, 1.08);
-    const scaleRim = flash ? matRgb(1, 1, 1, 7, 0.8) : matRgb(0.78, 0.84, 0.92, 7, 0, 1.06);
-    const hornBone = matRgb(0.96, 0.98, 1.0, 6, 0, 0.78);
-    const bellyFire = isWindup || isSpecial ? matRgb(1.0, 0.3, 0.08, 2, 0.94, 1.4) : matRgb(0.96, 0.58, 0.12, 2, 0.7, 1.32);
-    const wingMem = matRgb(0.2, 0.22, 0.32, 1, 0, 0.86);
-
-    const flapSpeed = isWindup || isSpecial ? 6.0 : 2.5;
-    const flapZ = isSpecialWindup ? 16 : isSpecial ? Math.sin(strikeP * Math.PI) * 20 : Math.sin(elapsed * flapSpeed) * 9;
-    const lungeX = isStrike ? Math.sin(strikeP * Math.PI) * 10 : isSpecialWindup ? -4 : 0;
-
-    // 4-Segment Sinuous Serpentine Tail + 7 Dorsal Spine Ridge Spikes + Barbed Spade Tip
-    const tWig = Math.sin(elapsed * 2.4 + e.phase) * 7;
-    addBoneRot(buf, -12 + lungeX, 0, 16 + bob, -26 + lungeX, tWig * 0.4, 13 + bob, 8.8, 6.4, scaleDark, yaw);
-    addBoneRot(buf, -26 + lungeX, tWig * 0.4, 13 + bob, -42 + lungeX, tWig * 0.9, 11 + bob, 6.2, 3.8, scaleDark, yaw);
-    addBoneRot(buf, -42 + lungeX, tWig * 0.9, 11 + bob, -56 + lungeX, tWig * 0.5, 14 + bob, 3.8, 1.6, scaleRim, yaw);
-    addTriRot(buf, -54 + lungeX, tWig * 0.5 - 4.0, 14 + bob, -54 + lungeX, tWig * 0.5 + 4.0, 14 + bob, -66 + lungeX, tWig * 0.4, 16.0 + bob, hornBone, yaw);
-    for (let ds = 0; ds < 7; ds++) {
-      const sx = lerp(12, -38, ds / 6) + lungeX;
-      const sy = ds > 2 ? tWig * ((ds - 2) * 0.2) : 0;
-      const sz = lerp(31, 16, ds / 6) + bob;
-      addBoneRot(buf, sx, sy, sz, sx - 2.8, sy, sz + 6.2, 1.7, 0.35, hornBone, yaw);
-    }
-
-    // Scaled Torso + Glowing Magma Chest + 4 Muscular Clawed Limbs
-    addEllipRot(buf, 0 + lungeX, 0, 18 + bob, 16.8, 12.6, 11.8, scaleDark, yaw);
-    addEllipRot(buf, 3 + lungeX, 0, 13.5 + bob, 11.2, 8.6, 7.8, bellyFire, yaw);
-    for (const side of [-1, 1]) {
-      addBoneRot(buf, 7 + lungeX, side * 10, 14 + bob, 11 + lungeX + stride * side * 0.4, side * 13, 1.8, 4.0, 2.9, scaleDark, yaw);
-      addBoneRot(buf, -9 + lungeX, side * 10, 14 + bob, -11 + lungeX - stride * side * 0.4, side * 13, 1.8, 4.4, 2.9, scaleDark, yaw);
-    }
-
-    // Twin Sweeping 3-Fingered Articulated Bat Wings + Elbow Hooks + Ribbed Spars!
-    for (const side of [-1, 1]) {
-      const wRootX = 4 + lungeX, wRootY = side * 9, wRootZ = 24 + bob;
-      const wElbowX = 12 + lungeX, wElbowY = side * 30, wElbowZ = 38 + flapZ * 0.7;
-      const wTipX = -6 + lungeX, wTipY = side * 56, wTipZ = 36 + flapZ;
-      const wMidX = -15 + lungeX, wMidY = side * 46, wMidZ = 28 + flapZ * 0.65;
-      const wBackX = -22 + lungeX, wBackY = side * 34, wBackZ = 21 + flapZ * 0.4;
-      addBoneRot(buf, wRootX, wRootY, wRootZ, wElbowX, wElbowY, wElbowZ, 3.0, 2.2, scaleRim, yaw);
-      addBoneRot(buf, wElbowX, wElbowY, wElbowZ, wElbowX + 4, wElbowY + side * 3, wElbowZ + 4, 1.6, 0.4, hornBone, yaw);
-      addBoneRot(buf, wElbowX, wElbowY, wElbowZ, wTipX, wTipY, wTipZ, 2.4, 0.9, scaleRim, yaw);
-      addBoneRot(buf, wElbowX, wElbowY, wElbowZ, wMidX, wMidY, wMidZ, 1.7, 0.7, hornBone, yaw);
-      addBoneRot(buf, wElbowX, wElbowY, wElbowZ, wBackX, wBackY, wBackZ, 1.6, 0.7, hornBone, yaw);
-      addTriRot(buf, wRootX, wRootY, wRootZ, wElbowX, wElbowY, wElbowZ, wTipX, wTipY, wTipZ, wingMem, yaw);
-      addTriRot(buf, wRootX, wRootY, wRootZ, wTipX, wTipY, wTipZ, wMidX, wMidY, wMidZ, wingMem, yaw);
-      addTriRot(buf, wRootX, wRootY, wRootZ, wMidX, wMidY, wMidZ, wBackX, wBackY, wBackZ, wingMem, yaw);
-    }
-
-    // Arched S-Curved Dragon Neck + Horned Wyrm Skull + Serrated Teeth + Twin Crown Antlers!
-    const neckReach = isSpecialWindup ? -4 : isStrike ? 8 : 0;
-    const jawDrop = isSpecialWindup || isSpecial ? 3.8 : 0;
-    addBoneRot(buf, 11 + lungeX, 0, 21 + bob, 22 + lungeX + neckReach, 0, 32 + bob, 7.2, 5.6, scaleDark, yaw);
-    addEllipRot(buf, 27 + lungeX + neckReach, 0, 35.5 + bob, 9.6, 6.6, 6.2, scaleRim, yaw);
-    addBoneRot(buf, 29 + lungeX + neckReach, 0, 35.5 + bob, 40.5 + lungeX + neckReach, 0, 34.5 + bob, 4.6, 2.2, scaleDark, yaw);
-    addBoneRot(buf, 28 + lungeX + neckReach, 0, 32.0 + bob - jawDrop * 0.3, 39.0 + lungeX + neckReach, 0, 31.0 + bob - jawDrop, 3.4, 1.6, scaleDark, yaw);
-    // Nasal horn + Twin Swept Antlers + Serrated Teeth
-    addBoneRot(buf, 38 + lungeX + neckReach, 0, 36.2 + bob, 41 + lungeX + neckReach, 0, 41.2 + bob, 1.3, 0.35, hornBone, yaw);
-    for (let tf = 0; tf < 2; tf++) {
-      addBoxRot(buf, (35.5 + tf * 2.5) + lungeX + neckReach, -1.6, 33.4 + bob, 0.55, 0.45, 1.2, hornBone, yaw);
-      addBoxRot(buf, (35.5 + tf * 2.5) + lungeX + neckReach, 1.6, 33.4 + bob, 0.55, 0.45, 1.2, hornBone, yaw);
-    }
-    addBoneRot(buf, 23 + lungeX + neckReach, -4, 38.5 + bob, 10 + lungeX + neckReach, -12.5, 52.5 + bob, 2.6, 0.5, hornBone, yaw);
-    addBoneRot(buf, 23 + lungeX + neckReach, 4, 38.5 + bob, 10 + lungeX + neckReach, 12.5, 52.5 + bob, 2.6, 0.5, hornBone, yaw);
-    addBoxRot(buf, 31 + lungeX + neckReach, -4.6, 37.8 + bob, 1.5, 1.2, 1.2, matRgb(1.0, 0.85, 0.2, 2, 0.96, 1.38), yaw);
-    addBoxRot(buf, 31 + lungeX + neckReach, 4.6, 37.8 + bob, 1.5, 1.2, 1.2, matRgb(1.0, 0.85, 0.2, 2, 0.96, 1.38), yaw);
-    if (isSpecialWindup || isSpecial) {
-      addEllipRot(buf, 37 + lungeX + neckReach, 0, 32.5 + bob, 4.8, 3.6, 3.6, bellyFire, yaw);
-    }
-  } else if (e.kind === 'hydra_boss') {
-    // BOSS 6: SCYLLA, ABYSSAL MIRE HYDRA — Scaled 3-Headed Fjord Serpent Beast with Dorsal Neck Fins & Venom Crowns!
-    const scaleDark = flash ? matRgb(1, 1, 1, 7, 0.85) : isSpecialWindup ? matRgb(0.18, 0.68, 0.72, 7, 0.1, 1.1) : matRgb(0.14, 0.36, 0.44, 7, 0, 1.08);
-    const scaleBright = flash ? matRgb(1, 1, 1, 7, 0.85) : matRgb(0.38, 0.84, 0.8, 7, 0.08, 1.06);
-    const finGlow = isWindup || isSpecial ? matRgb(0.45, 1.0, 0.85, 2, 0.94, 0.84) : matRgb(0.28, 0.88, 0.96, 2, 0.7, 0.84);
-    const fangMat = matRgb(0.96, 0.98, 1.0, 6, 0, 0.74);
-    const hydraEye = matRgb(0.55, 1.0, 0.35, 2, 0.96, 1.38);
-
-    const tSw = Math.sin(elapsed * 2.8 + e.phase) * 7.5;
-    addBoneRot(buf, -10, 0, 13 + bob, -25, tSw * 0.4, 10 + bob, 7.8, 5.4, scaleDark, yaw);
-    addBoneRot(buf, -25, tSw * 0.4, 10 + bob, -41, tSw, 8 + bob, 5.2, 2.4, scaleBright, yaw);
-    addTriRot(buf, -38, tSw - 4.5, 8 + bob, -38, tSw + 4.5, 8 + bob, -50, tSw * 0.8, 13 + bob, finGlow, yaw);
-
-    addEllipRot(buf, -2, 0, 14 + bob, 15.0, 12.0, 10.2, scaleDark, yaw);
-    addEllipRot(buf, 4, 0, 15.5 + bob, 10.6, 9.6, 8.6, scaleBright, yaw);
-    for (const side of [-1, 1]) {
-      addBoneRot(buf, 6, side * 9, 12 + bob, 10 + stride * side * 0.4, side * 13.5, 1.5, 3.8, 2.8, scaleDark, yaw);
-      addBoneRot(buf, -8, side * 9, 12 + bob, -10 - stride * side * 0.4, side * 13, 1.5, 4.0, 2.8, scaleDark, yaw);
-    }
-
-    const heads = [
-      { yOff: -11.5, len: 24, zTop: 35, phase: 0, reach: isStrike ? 9 : 0 },
-      { yOff: 0, len: 30, zTop: 43, phase: 2.1, reach: isSpecial || isStrike ? 12 : isWindup ? -5 : 0 },
-      { yOff: 11.5, len: 24, zTop: 35, phase: 4.2, reach: isStrike ? 9 : 0 }
-    ];
-    for (const hd of heads) {
-      const swayY = Math.sin(elapsed * 3.4 + hd.phase) * 4.0 + hd.yOff;
-      const swayZ = Math.cos(elapsed * 2.9 + hd.phase) * 2.5 + hd.zTop + bob;
-      const midX = 14 + hd.reach * 0.45;
-      const midY = swayY * 0.55;
-      const midZ = swayZ - 7;
-      const hx = 22 + hd.len * 0.4 + hd.reach;
-      addBoneRot(buf, 9, hd.yOff * 0.35, 18 + bob, midX, midY, midZ, 4.6, 3.6, scaleDark, yaw);
-      addBoneRot(buf, midX, midY, midZ, hx, swayY, swayZ, 3.8, 3.0, scaleBright, yaw);
-      // Bioluminescent Neck Sail Fin along curve
-      addTriRot(buf, 11, hd.yOff * 0.35, 22 + bob, midX - 2, midY, midZ + 6, hx - 2, swayY, swayZ + 5, finGlow, yaw);
-      addEllipRot(buf, hx + 2.5, swayY, swayZ + 0.5, 6.4, 4.6, 4.4, scaleBright, yaw);
-      addBoneRot(buf, hx + 3.5, swayY, swayZ - 0.5, hx + 11.5, swayY, swayZ - 1.2, 3.0, 1.5, scaleDark, yaw);
-      addBoneRot(buf, hx - 1, swayY - 2, swayZ + 3.5, hx - 7.5, swayY - 4.8, swayZ + 9.2, 1.5, 0.35, finGlow, yaw);
-      addBoneRot(buf, hx - 1, swayY + 2, swayZ + 3.5, hx - 7.5, swayY + 4.8, swayZ + 9.2, 1.5, 0.35, finGlow, yaw);
-      addBoxRot(buf, hx + 9.5, swayY - 1.2, swayZ - 2.0, 0.55, 0.45, 1.3, fangMat, yaw);
-      addBoxRot(buf, hx + 9.5, swayY + 1.2, swayZ - 2.0, 0.55, 0.45, 1.3, fangMat, yaw);
-      addBoxRot(buf, hx + 4.8, swayY - 2.6, swayZ + 2.0, 1.1, 1.0, 1.0, hydraEye, yaw);
-      addBoxRot(buf, hx + 4.8, swayY + 2.6, swayZ + 2.0, 1.1, 1.0, 1.0, hydraEye, yaw);
-    }
-  } else if (e.kind === 'reaper_boss') {
-    // BOSS 7: MALPHAS, SERAPH OF ASH — Six-Winged Fallen Solar Archon with Plumage Spars & 7-Gem Corona!
-    const hoverZ = 9 + Math.sin(elapsed * 2.6 + e.phase) * 3.5;
-    const obsPlate = flash ? matRgb(1, 1, 1, 2, 0.85) : matRgb(0.2, 0.2, 0.28, 2, 0, 1.08);
-    const goldPlate = flash ? matRgb(1, 1, 1, 2, 0.85) : matRgb(0.96, 0.74, 0.24, 2, 0.36, 1.18);
-    const solarFire = isWindup || isSpecial ? matRgb(1.0, 0.42, 0.12, 2, 0.96, 1.42) : matRgb(1.0, 0.78, 0.28, 2, 0.9, 1.36);
-    const wingFeather = matRgb(0.76, 0.18, 0.14, 1, 0.08, 0.78);
-
-    addBoneRot(buf, 0, -4.5, hoverZ + 12, -2, -5.5, hoverZ - 5, 3.0, 2.2, obsPlate, yaw);
-    addBoneRot(buf, 0, 4.5, hoverZ + 12, -2, 5.5, hoverZ - 5, 3.0, 2.2, obsPlate, yaw);
-    addTriRot(buf, -3, -7, hoverZ + 18, -3, 7, hoverZ + 18, -16, Math.sin(elapsed * 4) * 3, hoverZ - 4, wingFeather, yaw);
-
-    addBoxRot(buf, 0, 0, hoverZ + 22, 5.8, 8.6, 9.0, obsPlate, yaw);
-    addEllipRot(buf, 4.8, 0, hoverZ + 23.5, 2.8, 3.2, 3.6, solarFire, yaw);
-    addEllipRot(buf, 0.5, -10.5, hoverZ + 28, 4.8, 4.4, 4.0, goldPlate, yaw);
-    addEllipRot(buf, 0.5, 10.5, hoverZ + 28, 4.8, 4.4, 4.0, goldPlate, yaw);
-    addEllipRot(buf, 0.6, 0, hoverZ + 36, 5.0, 4.6, 5.4, goldPlate, yaw);
-    addBoxRot(buf, 5.2, 0, hoverZ + 36, 1.1, 3.2, 1.1, solarFire, yaw);
-    for (let hi = 0; hi < 7; hi++) {
-      const ha = -1.5 + hi * 0.5 + elapsed * 0.8;
-      addEllipRot(buf, -3.5, Math.sin(ha) * 11.5, hoverZ + 38 + Math.cos(ha) * 11.5, 1.35, 1.35, 1.35, solarFire, yaw);
-    }
-
-    // 6 Articulated Solar Wings + Primary Feather Spars!
-    const flap = Math.sin(elapsed * 3.8) * 6 + (isSpecialWindup ? 10 : 0);
-    for (const side of [-1, 1]) {
-      for (let wTier = 0; wTier < 3; wTier++) {
-        const zR = hoverZ + 28 - wTier * 4;
-        const ySpan = (45 - wTier * 8) * side;
-        const zTip = hoverZ + 47 - wTier * 13 + flap * (1 - wTier * 0.25);
-        const xTip = -12 - wTier * 5;
-        addBoneRot(buf, -3, side * 6, zR, xTip, ySpan, zTip, 2.4, 0.9, wTier === 0 ? solarFire : goldPlate, yaw);
-        addTriRot(buf, -3, side * 6, zR, xTip, ySpan, zTip, xTip - 11, ySpan * 0.65, zTip - 11, wingFeather, yaw);
+  if (e.kind === 'hydra_boss') {
+    // Scylla: five differently crowned heads fan out on independent S-curved necks.
+    const scale=M(.10,.29,.30,7), jade=M(.24,.55,.47,7), belly=M(.66,.65,.39,7);
+    const fin=M(.30,.28,.48,1), edge=M(.53,.72,.61), fang=M(.84,.85,.68,6), venom=M(.62,.96,.41,8,.48);
+    const tw=Math.sin(elapsed*1.8)*6;
+    B(-12,0,17+bob,-31,tw,11+bob,7.6,4.1,scale); B(-31,tw,11+bob,-54,tw*.6,15+bob,4.1,.55,jade);
+    for (const side of [-1,1]) T(-35,tw,14+bob,-51,tw*.6,17+bob,-44,tw+side*9,20+bob,fin);
+    E(-4,0,19+bob,17,12.1,10.9,scale); E(7,0,22+bob,10.5,11,10,jade);
+    for (let s=0;s<6;s++) E(-11+s*4,0,12+bob,2.8,8,2,belly);
+    for (const side of [-1,1]) {
+      for (const x of [-11,9]) {
+        const step=stride*side*(x<0?-1:1);
+        B(x,side*8,20+bob,x-3,side*15,10,3.2,2.1,jade);
+        B(x-3,side*15,10,x+step+4,side*17,1.8,2.1,1.3,scale);
+        for (let toe=-1;toe<=1;toe++) B(x+step+4,side*17+toe*1.6,2,x+step+10,side*17+toe*2.4,.6,.6,.08,fang);
       }
     }
+    const heads=[{y:-25,x:22,z:43,s:.82},{y:-13,x:33,z:52,s:.9},{y:0,x:38,z:64,s:1},{y:13,x:30,z:53,s:.9},{y:25,x:20,z:44,s:.82}];
+    heads.forEach((hd,n)=>{
+      const swing=Math.sin(elapsed*2.1+n*1.3)*2.1;
+      const reach=strikeAmount*Math.sin(Math.max(0,progress-n*.04)*Math.PI)*9-windAmount*2;
+      const hx=hd.x+reach,hy=hd.y+swing,hz=hd.z+bob+Math.cos(elapsed*2+n)*1.4;
+      const my=hy*.72,mz=hz-12;
+      B(7,hd.y*.3,23+bob,11,my*.65,mz-8,4.1,3,jade);
+      B(11,my*.65,mz-8,hd.x*.65,my,mz,3.0,2.6,scale);
+      B(hd.x*.65,my,mz,hx,hy,hz,2.6,2.5*hd.s,jade);
+      T(9,hd.y*.3,28+bob,hd.x*.65-3,my,mz+7,hx-3,hy,hz+5,fin);
+      B(hd.x*.65-3,my,mz+7,hx-3,hy,hz+5,.55,.3,edge);
+      E(hx+2,hy,hz,5.4*hd.s,3.6*hd.s,3.7*hd.s,jade);
+      B(hx+3,hy,hz-.3,hx+10,hy,hz-1.5,2.4*hd.s,1.3,scale);
+      B(hx+2,hy,hz-2.6,hx+9,hy,hz-3.2-strikeAmount*2,1.8,1,belly);
+      for (const side of [-1,1]) {
+        B(hx-1,hy+side*2,hz+2.5,hx-6,hy+side*6,hz+7+(n===2?3:0),1.1,.08,fang);
+        E(hx+4,hy+side*2.8*hd.s,hz+1.1,.65,.5,.55,venom);
+        B(hx+8,hy+side*1.3,hz-1,hx+7.6,hy+side*1.3,hz-4.2,.55,.07,fang);
+      }
+      if (n===2) crystal(hx-1,hy,hz+3.5,1.6,8,edge);
+    });
+    for (let n=0;n<4;n++) T(-13+n*5,-2,28+bob,-13+n*5,2,28+bob,-16+n*5,0,34+bob,fin);
+    return;
+  }
 
-    const swAng = isSpecial ? -1.6 + strikeP * Math.PI * 2.2 : isWindup ? -1.8 : isStrike ? lerp(-1.8, 1.0, strikeP) : -0.4;
-    const handX = 6 + Math.cos(swAng) * 5;
-    const handY = 9 + Math.sin(swAng) * 5;
-    const handZ = hoverZ + 23;
-    const tipX = handX + Math.cos(swAng) * 29;
-    const tipY = handY + Math.sin(swAng) * 25;
-    const tipZ = handZ + (isWindup ? 16 : isStrike ? -8 : 10);
-    addBoneRot(buf, 1, 9.5, hoverZ + 26, handX, handY, handZ, 2.4, 1.9, goldPlate, yaw);
-    addBoneRot(buf, handX, handY, handZ, tipX, tipY, tipZ, 2.0, 0.65, solarFire, yaw);
-  } else if (e.kind === 'behemoth_boss') {
-    // BOSS 8: AURELIUS, PALE CITADEL SOVEREIGN — Supreme Astral Titan + 4 Rune Monoliths + Royal Crown!
-    const moonSteel = flash ? matRgb(1, 1, 1, 2, 0.85) : isSpecialWindup ? matRgb(0.55, 0.88, 1.0, 2, 0.45, 1.14) : matRgb(0.78, 0.88, 0.98, 2, 0.14, 1.1);
-    const darkAbyss = matRgb(0.18, 0.22, 0.36, 2, 0, 0.92);
-    const astralGold = matRgb(0.98, 0.82, 0.34, 2, 0.34, 1.24);
-    const starGlow = matRgb(0.5, 0.94, 1.0, 2, 0.95, 1.42);
-    const cloakTrim = matRgb(0.42, 0.72, 0.96, 1, 0.3, 0.82);
-
-    const cW = Math.sin(elapsed * 4.0) * 4.5;
-    addTriRot(buf, -4, -12.5, 36 + bob, -4, 0, 36 + bob, -27, -10.5 + cW, 4, darkAbyss, yaw);
-    addTriRot(buf, -4, 0, 36 + bob, -4, 12.5, 36 + bob, -27, 10.5 + cW, 4, darkAbyss, yaw);
-    addTriRot(buf, -3.5, -8.5, 35 + bob, -3.5, 8.5, 35 + bob, -22, cW * 0.7, 7, cloakTrim, yaw);
-
-    addBoneRot(buf, 0, -6.8, 17 + bob, stride * 0.6, -7.2, 1.5, 4.6, 3.6, darkAbyss, yaw);
-    addBoneRot(buf, 0, 6.8, 17 + bob, -stride * 0.6, 7.2, 1.5, 4.6, 3.6, moonSteel, yaw);
-    addBoxRot(buf, 0, 0, 28 + bob, 9.0, 12.8, 12.0, darkAbyss, yaw);
-    addBoxRot(buf, 6.4, 0, 29 + bob, 3.5, 6.6, 8.8, astralGold, yaw);
-    addEllipRot(buf, 9.0, 0, 29.5 + bob, 3.2, 3.6, 4.0, starGlow, yaw);
-    addBoneRot(buf, 1, -12.8, 31 + bob, 7.8, -14.2, 24 + bob, 3.2, 2.5, moonSteel, yaw);
-    addBoxRot(buf, 9.6, -15.6, 24 + bob, 2.3, 8.6, 13.2, darkAbyss, yaw, 0, 0, 0, 0.35);
-    addBoxRot(buf, 10.3, -16.1, 24 + bob, 1.9, 7.3, 11.4, astralGold, yaw, 0, 0, 0, 0.35);
-    addEllipRot(buf, 11.2, -16.5, 24.5 + bob, 2.0, 2.4, 2.6, starGlow, yaw);
-
-    // Floating Rune Shoulder Monoliths & Crowned Astral Helm
-    addEllipRot(buf, 0.5, -14.2, 35.5 + bob, 7.0, 6.6, 5.8, moonSteel, yaw);
-    addEllipRot(buf, 0.5, 14.2, 35.5 + bob, 7.0, 6.6, 5.8, moonSteel, yaw);
-    addBoxRot(buf, -1, -16.8, 45 + bob + Math.sin(elapsed * 3) * 2.5, 2.9, 2.9, 7.5, starGlow, elapsed);
-    addBoxRot(buf, -1, 16.8, 45 + bob + Math.cos(elapsed * 3) * 2.5, 2.9, 2.9, 7.5, starGlow, -elapsed);
-
-    addEllipRot(buf, 0.8, 0, 44.5 + bob, 6.6, 6.0, 7.0, moonSteel, yaw);
-    addBoneRot(buf, 0.8, -4.8, 48 + bob, 0, -12.0, 59 + bob, 2.6, 0.55, astralGold, yaw);
-    addBoneRot(buf, 0.8, 4.8, 48 + bob, 0, 12.0, 59 + bob, 2.6, 0.55, astralGold, yaw);
-    addBoneRot(buf, 1.2, 0, 49 + bob, 0.5, 0, 62 + bob, 2.5, 0.5, starGlow, yaw);
-    addBoxRot(buf, 7.0, 0, 44.5 + bob, 1.4, 4.2, 1.5, starGlow, yaw);
-
-    // 4 Orbiting Astral Shield Orbs + Celestial Greatsword
-    for (let o = 0; o < 4; o++) {
-      const oa = elapsed * 2.1 + (o * Math.PI * 0.5);
-      buf.addEllipsoid(Math.cos(oa) * 25, Math.sin(oa) * 25, 28 + bob + Math.sin(oa * 2) * 4, 3.6, 3.6, 3.6, starGlow);
+  if (e.kind === 'reaper_boss') {
+    // Malphas: an elongated funerary seraph with real feather vanes and a crescent scythe.
+    const black=M(.14,.18,.24,1), fold=M(.31,.33,.40,1), lining=M(.50,.10,.18,1);
+    const ivory=M(.80,.79,.67,6), steel=M(.62,.67,.68), gold=M(.67,.48,.25), ember=M(1,.42,.16,8,.55);
+    const h=7+Math.sin(elapsed*2)*1.6;
+    for (let p=0;p<8;p++) {
+      const a=p*Math.PI/4, flutter=Math.sin(elapsed*2.8+p)*2.6;
+      T(-1+Math.cos(a)*3,Math.sin(a)*5,h+46,-1+Math.cos(a+.8)*3,Math.sin(a+.8)*5,h+46,
+        -8+Math.cos(a)*10+flutter,Math.sin(a)*13,h+(p%3)*3,p%3===0?lining:p%2?fold:black);
     }
-    const swAng = isSpecial ? -1.8 + strikeP * Math.PI * 2.5 : isWindup ? -2.0 : isStrike ? lerp(-2.0, 1.2, strikeP) : -0.45;
-    const hX = 7 + Math.cos(swAng) * 6;
-    const hY = 11 + Math.sin(swAng) * 6;
-    const hZ = 27 + bob + (isWindup ? 10 : 0);
-    const tX = hX + Math.cos(swAng) * 32;
-    const tY = hY + Math.sin(swAng) * 27;
-    const tZ = hZ + (isWindup ? 16 : isStrike ? -10 : 12);
-    addBoneRot(buf, 1, 11.5, 31 + bob, hX, hY, hZ, 2.8, 2.2, moonSteel, yaw);
-    addBoneRot(buf, hX, hY, hZ, tX, tY, tZ, 2.2, 0.65, starGlow, yaw);
+    E(0,0,h+44,3.7,5.4,8.8,black);
+    B(-1,0,h+42,0,0,h+61,1.1,1.0,ivory);
+    E(-1,0,h+65,4.5,4.1,5.8,black); E(2.5,0,h+64,3.0,3.1,4.2,ivory);
+    T(5.1,-2,h+65.5,5.1,2,h+65.5,6.5,0,h+59,ivory);
+    for (const side of [-1,1]) {
+      E(5.2,side*1.4,h+65,.55,.65,.55,black); E(5.5,side*1.4,h+65,.25,.38,.3,ember);
+      B(0,side*5,h+50,1,side*10,h+46+windAmount*5,1.35,1.0,ivory);
+      B(1,side*10,h+46+windAmount*5,5,side*11,h+42+windAmount*9,1.0,.7,ivory);
+      T(-1,side*5,h+51,5,side*11,h+43,0,side*14,h+32,fold);
+      const flap=Math.sin(elapsed*2.6+side*.2)*3+windAmount*8;
+      for (let tier=0;tier<3;tier++) {
+        const yTip=side*(43-tier*7),zTip=h+67-tier*17+flap*(1-tier*.2),xTip=-13-tier*4;
+        B(-3,side*5,h+48-tier*4,xTip,yTip,zTip,1.6,.5,steel);
+        for (let feather=0;feather<6;feather++) {
+          const t=(feather+1)/6,y=side*(9+(33-tier*7)*t),z=lerp(h+48-tier*4,zTip,t)+Math.sin(elapsed*2.6-tier*.4-t*.8)*t;
+          const x=lerp(-3,xTip,t);
+          B(x,y,z,x-12-t*4,y*1.02,z-12,1.4,.12,feather%3===0?ivory:fold);
+        }
+      }
+    }
+    for (let segment=0;segment<4;segment++) {
+      const offset=segment*Math.PI*.5+.2;
+      for (let n=0;n<3;n++) {
+        const a=offset+n*.28,b=a+.25;
+        B(-5,Math.cos(a)*13,h+66+Math.sin(a)*13,-5,Math.cos(b)*13,h+66+Math.sin(b)*13,.5,.5,gold);
+      }
+    }
+    const a=weaponAngle(-.28,-1.9,1.0,2.3);
+    const hx=6+Math.cos(a)*5,hy=11+Math.sin(a)*5,hz=h+40+windAmount*6;
+    const tx=hx+Math.cos(a)*19,ty=hy+Math.sin(a)*19,tz=hz+31;
+    B(5,11,h+42+windAmount*9,hx,hy,hz,1,.8,ivory);
+    B(hx-Math.cos(a)*12,hy-Math.sin(a)*12,hz-25,tx,ty,tz, .85,.5,gold);
+    // Six tapered triangles form a continuous hooked blade, never a glowing rod.
+    const points=[[0,0],[7,3],[15,1],[22,-5],[25,-13],[22,-20]];
+    for (let n=0;n<points.length-1;n++) {
+      const [u,v]=points[n],[u2,v2]=points[n+1];
+      const px=tx+Math.cos(a)*u,py=ty+Math.sin(a)*u;
+      const qx=tx+Math.cos(a)*u2,qy=ty+Math.sin(a)*u2;
+      T(px,py,tz+v,qx,qy,tz+v2,px-Math.sin(a)*2.8,py+Math.cos(a)*2.8,tz+v-2.5,steel);
+      B(px,py,tz+v,qx,qy,tz+v2,.38,.16,ivory);
+    }
+    E(4.2,0,h+47,.7,1.1,2,ember);
+    return;
+  }
+
+  if (e.kind === 'behemoth_boss') {
+    // Aurelius: a lion-faced celestial titan in sculpted ivory and cobalt royal armour.
+    const ivory=M(.78,.80,.73), dark=M(.13,.20,.31), gold=M(.80,.62,.29), cloth=M(.10,.23,.37,1);
+    const steel=M(.46,.60,.69), pale=M(.92,.88,.69,6), star=M(.38,.83,.96,8,.50);
+    const z=bob, sw=Math.sin(elapsed*2.4)*3;
+    for (const side of [-1,1]) {
+      T(-5,side*10,55+z,-5,0,55+z,-25,side*14+sw,5,cloth);
+      B(-5,side*10,55+z,-25,side*14+sw,5,.45,.4,gold);
+      const step=stride*side,lift=Math.max(0,Math.cos(gait+(side>0?0:Math.PI)))*move*2.8;
+      B(0,side*7,31+z,step*.5+1,side*8,17+lift*.4,4,3.5,dark);
+      E(step*.5+3,side*8,17+lift*.4,3.6,3.8,3,ivory);
+      B(step*.5+1,side*8,14+lift*.4,step,side*8.3,3+lift,3.3,2.8,steel);
+      Q(step+3,side*8.3,2.5+lift,5.7,3.4,2.5,ivory);
+      for (let toe=-1;toe<=1;toe++) B(step+6,side*8.3+toe*1.5,2+lift,step+9,side*8.3+toe*1.7,.6+lift,.75,.12,pale);
+      Q(0,side*7,30+z,4.5,3,5,ivory,side*.18);
+    }
+    E(-1,0,38+z,7,8.6,8,dark); E(-1,0,48+z,7.8,12.6,10.5,ivory);
+    for (const side of [-1,1]) {
+      T(6,0,57+z,6.2,side*11,51+z,6.3,side*5,39+z,steel);
+      B(6.7,0,55+z,6.6,side*8,48+z,.6,.5,gold);
+      E(0,side*15,54+z,6.6,6.4,5.2,ivory);
+      for (let fin=0;fin<3;fin++) T(-3-fin*2,side*(12+fin*2),57+z,3-fin*2,side*(18+fin*2),54+z,-7-fin*2,side*(19+fin*2),60+z,gold);
+    }
+    // Leonine mask, jutting muzzle and a swept crown distinguish him from Malakor.
+    E(.5,0,66+z,5.3,5.4,6.9,ivory); E(4.7,0,64+z,4.8,4.1,3.2,pale);
+    Q(8.1,0,65+z,1,1.9,.9,dark); Q(7,0,61.5+z,2.4,2.4,.75,gold);
+    for (const side of [-1,1]) {
+      E(4.7,side*4.5,68+z,.8,1,.6,star);
+      B(1,side*4,70+z,-4,side*10,78+z,1.9,.8,gold);
+      B(-4,side*10,78+z,-11,side*12,80+z,.8,.1,pale);
+      for (let mane=0;mane<4;mane++) T(-2,side*4.5,70-mane*3+z,-6,side*8,67-mane*3+z,-8,side*4,60-mane*3+z,steel);
+    }
+    crystal(-1,0,71+z,2,11,gold);
+    E(7.4,0,49+z,1.7,2.0,2.8,star);
+    const sx=10+windAmount*3,sy=-17,sz=37+z;
+    B(0,-14,51+z,6,-18,42+z,3.2,2.4,ivory);
+    T(sx,sy-8,sz+14,sx,sy+8,sz+14,sx+1,sy,sz-17,dark);
+    for (const side of [-1,1]) {
+      B(sx,sy+side*8,sz+14,sx+1,sy,sz-17,.8,.65,gold);
+      T(sx+.8,sy,sz+11,sx+.8,sy+side*5.4,sz+7,sx+1.2,sy,sz-9,ivory);
+    }
+    E(sx+1.8,sy,sz+4,1.2,2.0,2.7,star);
+    const a=weaponAngle(-.35,-1.9,1.0,2.1);
+    const hx=7+Math.cos(a)*7,hy=14+Math.sin(a)*7,hz=43+z+windAmount*10;
+    const tx=hx+Math.cos(a)*37,ty=hy+Math.sin(a)*37,tz=hz+14+windAmount*3-strikeAmount*27;
+    const ex=2+Math.cos(a-.4)*4,ey=17+Math.sin(a-.4)*3,ez=45+z+windAmount*7;
+    B(0,14,52+z,ex,ey,ez,3.1,2.5,ivory); B(ex,ey,ez,hx,hy,hz,2.4,2.1,steel);
+    B(hx-Math.cos(a)*6,hy-Math.sin(a)*6,hz-3,hx,hy,hz,.95,.95,dark);
+    B(hx-Math.sin(a)*6,hy+Math.cos(a)*6,hz,hx+Math.sin(a)*6,hy-Math.cos(a)*6,hz,.9,.6,gold);
+    for (const side of [-1,1]) T(hx-Math.sin(a)*side*3,hy+Math.cos(a)*side*3,hz,tx,ty,tz,hx+Math.cos(a)*25-Math.sin(a)*side*2.3,hy+Math.sin(a)*25+Math.cos(a)*side*2.3,lerp(hz,tz,.67),ivory);
+    B(hx,hy,hz,tx,ty,tz,.55,.12,steel);
+    for (let n=0;n<4;n++) {
+      const a=elapsed*.65+n*Math.PI/2,r=phase===3?35:30;
+      const x=Math.cos(a)*r,y=Math.sin(a)*r,zz=36+z+Math.sin(a*2)*4;
+      Q(x,y,zz,2.2,2.2,6,dark,-a);
+      crystal(x,y,zz+6,2.3,5,gold);
+      B(x+2.3,y,zz-3,x+2.3,y,zz+3,.35,.35,star);
+    }
   }
 }
 
 function isMovingOrStepping(e) {
   return Boolean(e.moving || e.windup > 0 || (e.strikeTimer || 0) > 0);
+}
+
+// Each added family uses its own skeleton and attack pose; no rescaled generic mob.
+function buildExtendedMob3D(buf, e, elapsed, { yaw, bob, stride, sc, flash, gait, move, windAmount, strikeAmount, impact, progress, legCycle }) {
+  const phase = e.phase || 0;
+  const wind = windAmount, cast = impact;
+  const E = (x, y, z, rx, ry, rz, m, fur = 0) => addEllipRot(buf, x, y, z, rx, ry, rz, m, yaw, 0, 0, 0, fur);
+  const B = (ax, ay, az, bx, by, bz, ra, rb, m) => addBoneRot(buf, ax, ay, az, bx, by, bz, ra, rb, m, yaw);
+  const Q = (x, y, z, hx, hy, hz, m, extra = 0) => addBoxRot(buf, x, y, z, hx, hy, hz, m, yaw, 0, 0, 0, extra);
+  const T = (ax, ay, az, bx, by, bz, cx, cy, cz, m) => addTriRot(buf, ax, ay, az, bx, by, bz, cx, cy, cz, m, yaw);
+  const M = (r, g, b, type = 2, glow = 0) => flash ? matRgb(1, 1, 1, type, 0.7) : matRgb(r, g, b, type, glow);
+
+  if (e.kind === 'grave_scarab') {
+    const shell = M(0.16, 0.29, 0.29, 7), edge = M(0.56, 0.59, 0.32, 2);
+    const chitin = M(0.13, 0.16, 0.18, 7), jade = M(0.29, 0.85, 0.58, 2, 0.45);
+    const z = 8 + bob * 0.35;
+    for (const side of [-1, 1]) {
+      for (let leg = 0; leg < 3; leg++) {
+        const x = -7 + leg * 6.5;
+        const foot = legCycle((leg % 2 ? Math.PI : 0) + (side > 0 ? Math.PI : 0), 3.4, 2.5, .66);
+        const step = foot.x;
+        B(x, side * 5.6, z, x - 3 + step, side * 14, 7.7 + foot.lift * .55, 1.4, 1.1, edge);
+        B(x - 3 + step, side * 14, 7.7 + foot.lift * .55, x + 1 + step, side * 19, 0.8 + foot.lift, 1.1, 0.5, chitin);
+      }
+      E(-2.6, side * 4.2, z + 2.6, 10.4 * sc, 5.8, 5.8, shell);
+      B(-11.8, side * 0.9, z + 5, 5, side * 0.7, z + 6.4, 0.5, 0.5, edge);
+      const spread = wind * 3 - cast;
+      B(9.3, side * 4.5, z + 0.4, 16.8, side * (7.2 + spread), z + 2, 1.9, 1.0, edge);
+      B(16.8, side * (7.2 + spread), z + 2, 20.5, side * 3.8, z + 2.8, 1.0, 0.3, chitin);
+      E(11.2, side * 2.7, z + 4.1, 0.8, 0.9, 0.8, jade);
+      for (let stripe = 0; stripe < 3; stripe++) Q(-7 + stripe * 4.6, side * 5.9, z + 6, 0.45, 1.3, 0.45, edge, side * 0.35);
+    }
+    E(8.3, 0, z + 0.6, 5.2, 5.1, 4.2, chitin);
+    E(1.8, 0, z + 0.5, 7.3, 5, 4.9, shell);
+    B(12.3, 0, z + 2.2, 17.5, 0, z + 8.5, 1.5, 0.35, edge);
+    E(-2, 0, z + 7, 1.4, 1.3, 0.65, jade);
+    return true;
+  }
+
+  if (e.kind === 'frost_revenant') {
+    const ice = M(0.52, 0.78, 0.86, 2), plate = M(0.40, 0.50, 0.57), dark = M(0.14, 0.24, 0.31);
+    const pelt = M(0.53, 0.63, 0.65, 4), soul = M(0.52, 0.93, 1.0, 2, 0.55);
+    for (const side of [-1, 1]) {
+      const foot = legCycle(side < 0 ? 0 : Math.PI, 4.3, 3.2, .63);
+      const step = foot.x;
+      B(0, side * 3.4, 13 + bob, step * 0.4, side * 3.8, 7 + foot.lift * .5, 2.3, 1.8, dark);
+      B(step * 0.4, side * 3.8, 7 + foot.lift * .5, step, side * 3.8, 1.2 + foot.lift, 1.9, 1.3, plate);
+      E(step + 1, side * 3.8, 1 + foot.lift, 2.5, 1.7, 1, plate);
+      E(0, side * 6.8, 27 + bob, 3.4, 3.8, 3, pelt, 0.4);
+      B(0, side * 7, 29 + bob, -2.1, side * 10, 37 + bob, 1.5, 0.3, ice);
+    }
+    T(-2, -6, 26 + bob, -2, 6, 26 + bob, -10.5, Math.sin(elapsed * 3) * 2, 5, dark);
+    E(0, 0, 21 + bob, 4.6, 5.9, 7.3, plate);
+    for (let rib = 0; rib < 3; rib++) B(4.1, -3, 18 + rib * 2 + bob, 4.1, 3, 18 + rib * 2 + bob, 0.45, 0.45, ice);
+    E(0.6, 0, 32 + bob, 3.8, 3.5, 4.2, dark);
+    Q(4.1, 0, 32 + bob, 0.6, 2.5, 0.7, soul);
+    for (let crown = -1; crown <= 1; crown++) B(0, crown * 2.6, 35 + bob, -1.4, crown * 4.3, 41.5 + bob - Math.abs(crown), 1.1, 0.25, ice);
+    const lift = wind * 6 - cast * 4;
+    B(0, 6, 24 + bob, 6, 8, 19 + bob + lift, 2.0, 1.4, plate);
+    B(6, 8, 19 + bob + lift, 13, 8, 15 + lift, 1.5, 1.2, dark);
+    B(1, 8, 3 + lift, 18, 8, 34 + lift, 0.8, 0.8, plate);
+    T(15, 8, 29 + lift, 19, 8, 40 + lift, 21, 8, 30 + lift, ice);
+    B(0, -6, 25 + bob, 4, -8, 17 + bob, 2, 1.2, plate);
+    Q(5, -8, 19 + bob, 0.9, 3.4, 5, ice, 0.25);
+    return true;
+  }
+
+  if (e.kind === 'thorn_deer') {
+    const bark = M(0.32, 0.27, 0.21, 1), hide = M(0.46, 0.40, 0.27, 4), moss = M(0.30, 0.43, 0.27, 5);
+    const ivory = M(0.76, 0.78, 0.64, 6), soul = M(0.64, 0.89, 0.56, 2, 0.46);
+    const z = 15.4 + bob * 0.5;
+    for (const side of [-1, 1]) {
+      for (const fore of [-1, 1]) {
+        const foot = legCycle(fore * side > 0 ? Math.PI : 0, 5, 4.3, .5);
+        const step = foot.x;
+        const x = fore > 0 ? 7 : -8;
+        B(x, side * 3.6, z, x + step * 0.4 - fore, side * 4, 7 + foot.lift * .5, 1.8, 1.1, hide);
+        B(x + step * 0.4 - fore, side * 4, 7 + foot.lift * .5, x + step, side * 4.2, .8 + foot.lift, 1.1, 0.65, bark);
+        E(x + step + 0.5, side * 4.2, .7 + foot.lift, 1.5, 1.1, 0.8, bark);
+      }
+    }
+    E(-2, 0, z, 11, 5.3, 5.7, hide, 0.18);
+    E(-7, 0, z + 3.8, 6.5, 5.2, 3.2, moss);
+    B(6, 0, z + 1, 10.5, 0, z + 12, 3.6, 2.5, hide);
+    E(13.1, 0, z + 13, 4.8, 2.7, 3.2, ivory);
+    B(15, 0, z + 12.7, 19, 0, z + 11.1, 1.8, 1.0, ivory);
+    const dip = -wind * 3 + cast * 2;
+    for (const side of [-1, 1]) {
+      E(14.2, side * 2.4, z + 13.8, 0.8, 0.6, 0.8, soul);
+      B(10, side * 1.8, z + 15, 7, side * 7, z + 18, 1.4, 0.4, hide);
+      B(10, side * 1.8, z + 15, 6, side * 7.8, z + 27 + dip, 1.1, 0.4, bark);
+      B(6, side * 7.8, z + 27 + dip, 10, side * 10.5, z + 33 + dip, 0.6, 0.2, ivory);
+      B(7.2, side * 5.9, z + 23 + dip, 13, side * 8.5, z + 28 + dip, 0.65, 0.2, ivory);
+      B(6, side * 7.8, z + 27 + dip, 2, side * 11.8, z + 30 + dip, 0.6, 0.2, ivory);
+      B(-2, side * 4.8, z + 2, -4, side * 6.4, z - 5, 0.65, 0.25, moss);
+    }
+    E(7.6, 0, z + 6, 1.9, 2.8, 2.7, soul);
+    B(-12, 0, z + 1, -16, Math.sin(elapsed * 2.2 + gait * .6 - .8), z - 1, 1.4, 0.5, moss);
+    return true;
+  }
+
+  if (e.kind === 'ember_imp') {
+    const coal = M(0.25, 0.20, 0.20, 7), ember = M(0.87, 0.36, 0.15, 2, 0.45), bone = M(0.64, 0.51, 0.33, 6);
+    const membrane = M(0.39, 0.18, 0.16, 1), glow = M(1.0, 0.70, 0.23, 2, 0.7);
+    const z = 9 + bob;
+    for (const side of [-1, 1]) {
+      const foot = legCycle(side < 0 ? 0 : Math.PI, 2.8, 2.4, .58);
+      B(-2, side * 3, z, foot.x * .45, side * 4.3, 5 + foot.lift * .5, 1.8, 1.3, coal);
+      B(foot.x * .45, side * 4.3, 5 + foot.lift * .5, 2 + foot.x, side * 5, 2 + foot.lift, 1.3, 1, coal);
+      E(3 + foot.x, side * 5, 1 + foot.lift, 2.5, 1.7, .9, coal);
+      const flap = Math.sin(elapsed * 2.7 + gait * .8 - .4) * (1.1 + move * 1.9) + wind * 2;
+      B(-2, side * 3.8, z + 6, -6, side * 12, z + 13 + flap, 1.1, 0.5, bone);
+      T(-2, side * 3.8, z + 6, -6, side * 12, z + 13 + flap, -10, side * 15, z + 2 + flap * 0.3, membrane);
+      B(-6, side * 12, z + 13 + flap, -10, side * 15, z + 2 + flap * 0.3, 0.5, 0.25, coal);
+      B(3, side * 2.9, z + 14, 0, side * 5.2, z + 21, 1.2, 0.25, bone);
+      E(7, side * 1.8, z + 11.5, 0.8, 0.65, 0.8, glow);
+      const lift = wind * 6 + cast * 3;
+      B(0, side * 4.5, z + 7, 7, side * 7, z + 2 + lift, 1.5, 0.9, coal);
+      E(8.4, side * 7, z + 2 + lift, 1.7, 1.5, 1.4, ember);
+      const orb = Math.max(.035, wind);
+      E(9, side * 7, z + 5 + lift, 2 * orb, 2 * orb, 2 * orb, glow);
+    }
+    E(0, 0, z + 3, 4, 4.3, 5.6, coal);
+    E(2, 0, z + 10.6, 4.7, 3.7, 4, coal);
+    B(3.7, 0, z + 1, 4.2, 0, z + 7, 0.6, 0.8, ember);
+    const tail = Math.sin(elapsed * 2.2 + gait * .65 - .8 + phase) * (1 + move * 2);
+    B(-4, 0, z, -10, tail, z - 2, 1.0, 0.8, coal);
+    B(-10, tail, z - 2, -17, tail + 2, z + 3, 0.8, 0.4, coal);
+    T(-16, tail, z + 1.5, -16, tail + 4, z + 2, -20, tail + 1, z + 7, ember);
+    return true;
+  }
+
+  if (e.kind === 'tide_crab') {
+    const shell = M(0.27, 0.43, 0.47, 7), rim = M(0.59, 0.65, 0.59), dark = M(0.16, 0.25, 0.27, 7);
+    const coral = M(0.67, 0.43, 0.32, 3), glow = M(0.77, 0.91, 0.67, 2, 0.42);
+    const z = 6.2 + bob * 0.25;
+    for (const side of [-1, 1]) {
+      for (let i = 0; i < 4; i++) {
+        const x = -7 + i * 4;
+        const foot = legCycle((i % 2 ? Math.PI : 0) + (side > 0 ? Math.PI : 0), 3, 1.9, .67);
+        const step = foot.x;
+        B(x, side * 6, z, x - 2 + step, side * 13, 5 + foot.lift * .5, 1.2, 0.9, shell);
+        B(x - 2 + step, side * 13, 5 + foot.lift * .5, x - 4 + step, side * 18, .7 + foot.lift, 0.9, 0.4, dark);
+      }
+      const lift = wind * 4 - cast;
+      const armY = side * 10;
+      B(7, side * 5, z, 11, armY, z + 2 + lift, 2, 2.6, shell);
+      E(13, armY, z + 3 + lift, side < 0 ? 5 : 3.7, 3.0, 3, rim);
+      const spread = 1 + wind * 2 - cast * .65;
+      B(15.4, armY, z + 4.1 + lift, 21, armY + spread * side, z + 5 + lift, 1.9, 0.3, shell);
+      B(15.4, armY, z + 1.6 + lift, 20.6, armY - spread * side, z + 2.6 + lift, 1.5, 0.3, shell);
+      B(7.3, side * 3.2, z + 3, 10, side * 4.8, z + 8, 0.7, 0.7, dark);
+      E(10, side * 4.8, z + 8, 1.1, 1.0, 1.1, glow);
+    }
+    E(-1.7, 0, z, 10, 8.4, 4.6, dark);
+    E(-1.7, 0, z + 2, 9.6 * sc, 8.2 * sc, 4.4, shell);
+    B(-10, 0, z + 5.2, 5.5, 0, z + 5.5, 0.65, 0.65, rim);
+    for (let i = -1; i <= 1; i++) {
+      B(-4 + i * 3, -2, z + 5, -5 + i * 4, -3, z + 9 + (i === 0 ? 1 : 0), 1.3, 0.5, coral);
+      E(-3 + i * 3.2, 4, z + 4.8, 1.0, 1.2, 0.8, rim);
+    }
+    return true;
+  }
+
+  if (e.kind === 'cultist') {
+    const robe = M(0.20, 0.22, 0.32, 1), fold = M(0.36, 0.35, 0.46, 1), leather = M(0.25, 0.19, 0.18, 1);
+    const brass = M(0.64, 0.53, 0.31), paper = M(0.74, 0.70, 0.52, 6), soul = M(0.62, 0.73, 0.98, 2, 0.52);
+    const z = bob * .35;
+    for (const side of [-1, 1]) {
+      const foot = legCycle(side < 0 ? 0 : Math.PI, 3, 2.3, .65);
+      B(-1, side * 2.5, 10 + z, foot.x * .5, side * 2.8, 5 + foot.lift * .5, 1.5, 1.2, leather);
+      B(foot.x * .5, side * 2.8, 5 + foot.lift * .5, foot.x, side * 3, 1 + foot.lift, 1.2, .9, leather);
+      E(foot.x + .8, side * 3, .9 + foot.lift, 1.8, 1.2, .8, leather);
+    }
+    for (let panel = 0; panel < 6; panel++) {
+      const a = panel * Math.PI / 3;
+      const wave = Math.sin(elapsed * 2 + gait * .7 - panel * .55 + phase) * (.35 + move * .8);
+      B(-1, Math.sin(a) * 2, 18 + z, -2 + Math.cos(a) * 3, Math.sin(a) * 6, 2 + wave, 2.3, 2.0, panel % 2 ? robe : fold);
+    }
+    E(0, 0, 21 + z, 4.2, 5.8, 6.2, robe);
+    Q(1.2, 0, 15 + z, 3.9, 5.9, 0.7, leather);
+    E(0, 0, 30 + z, 4.5, 4.2, 5.1, fold);
+    E(2.7, 0, 29.7 + z, 3.1, 3.1, 3.7, robe);
+    Q(5.5, 0, 29.7 + z, 0.35, 1.7, 0.5, soul);
+    B(2.4, 0, 24 + z, 3.8, 0, 18 + z, 0.4, 0.5, brass);
+    E(4, 0, 18 + z, 0.9, 0.8, 1.2, soul);
+    const lift = wind * 5 + cast * 2;
+    B(0, -5.3, 23 + z, 7, -7, 19 + z + lift, 2.0, 1.3, robe);
+    B(0, 5.3, 23 + z, 6, 8, 17 + z, 2.0, 1.3, robe);
+    B(6, 8, 1, 7.5, 8, 36, 0.8, 0.65, brass);
+    B(7.5, 8, 34, 10.5, 8, 40, 0.6, 0.3, brass);
+    B(10.5, 8, 40, 13, 8, 35.5, 0.6, 0.3, brass);
+    E(10.4, 8, 36, 1.5, 1.5, 2.2, soul);
+    const bookZ = 23 + lift + Math.sin(elapsed * 2) * 0.6;
+    Q(9, -8, bookZ, 3.3, 3.2, 0.8, leather, -0.3);
+    Q(9, -8, bookZ + 0.9, 2.8, 2.8, 0.35, paper, -0.3);
+    B(9, -10.7, bookZ + 1.2, 9, -5.3, bookZ + 1.2, 0.3, 0.3, brass);
+    for (let star = 0; star < 3; star++) {
+      const a = elapsed * 2 + star * Math.PI * 2 / 3;
+      E(9 + Math.cos(a) * 4.2 * wind, -8 + Math.sin(a) * 4.2 * wind, bookZ + 4, Math.max(.025, .55 * wind), Math.max(.025, .55 * wind), Math.max(.025, .8 * wind), soul);
+    }
+    return true;
+  }
+  return false;
+}
+
+// The archive guardian has a separate silhouette: hourglass core, paper mantle,
+// quill sceptre and a suspended armillary astrolabe rather than the world's lich.
+function buildArchivist3D(buf, e, elapsed, { yaw, bob, flash, isWindup, isStrike, isSpecial, phase = 1 }) {
+  // A ceremonial astronomer, built around a physical brass armillary and orbiting folios.
+  const M=(r,g,b,type=2,glow=0)=>flash?matRgb(.95,.98,1,type,.45):matRgb(r,g,b,type,glow);
+  const ink=M(.11,.23,.29,1), robe=M(.20,.40,.44,1), fold=M(.30,.51,.50,1);
+  const paper=M(.84,.79,.61,6), aged=M(.56,.51,.36,6), brass=M(.76,.57,.30), bone=M(.89,.87,.72,6);
+  const glass=M(.38,.77,.82,8,.38), black=M(.05,.095,.13,1), ruby=M(.57,.16,.19);
+  const windAmount=clamp(e.visualWindup??(isWindup?1:0),0,1),strikeAmount=clamp(e.visualStrike??(isStrike?1:0),0,1);
+  const specialAmount=clamp(e.visualSpecial??(isSpecial?1:0),0,1);
+  const pose=(x,y,z)=>{
+    const w=clamp((z-22)/40,0,1),turn=(Math.sin(elapsed*1.3)*.035-windAmount*.08+strikeAmount*.1)*w;
+    return [x*Math.cos(turn)-y*Math.sin(turn)+windAmount*w*-1.5,x*Math.sin(turn)+y*Math.cos(turn)+Math.sin(elapsed*1.6)*w*.7,z];
+  };
+  const B=(ax,ay,az,bx,by,bz,ra,rb,m)=>addBoneRot(buf,...pose(ax,ay,az),...pose(bx,by,bz),ra,rb,m,yaw);
+  const E=(x,y,z,rx,ry,rz,m)=>addEllipRot(buf,...pose(x,y,z),rx,ry,rz,m,yaw);
+  const Q=(x,y,z,hx,hy,hz,m,a=0)=>addBoxRot(buf,...pose(x,y,z),hx,hy,hz,m,yaw,0,0,0,a);
+  const T=(ax,ay,az,bx,by,bz,cx,cy,cz,m)=>addTriRot(buf,...pose(ax,ay,az),...pose(bx,by,bz),...pose(cx,cy,cz),m,yaw);
+  const z=7+Math.sin(elapsed*2)*1.3;
+  // Eight very long split robe panels; alternating gold seams expose the slim waist.
+  for(let p=0;p<8;p++) {
+    const a=p*Math.PI/4,w=Math.sin(elapsed*2.4+p)*1.7;
+    const x=Math.cos(a)*3.6,y=Math.sin(a)*5;
+    T(x,y,z+42,Math.cos(a+.6)*4,Math.sin(a+.6)*5,z+42,-7+Math.cos(a)*13+w,Math.sin(a)*15,z+1+(p%3)*2,p%2?robe:ink);
+    B(x,y,z+42,-7+Math.cos(a)*13+w,Math.sin(a)*15,z+1+(p%3)*2,.35,.22,brass);
+    if(p%2===0) T(x,y,z+39,x+1.7,y+1,z+38,-5+Math.cos(a)*9+w,Math.sin(a)*12,z+5,paper);
+  }
+  E(-1,0,z+41,4.6,6.2,9,ink); E(0,0,z+47,4.4,7.3,5,robe);
+  Q(3,0,z+34,2,5,.8,brass);
+  // An actual hourglass in an open six-post cage, not an emissive chest blob.
+  for(let post=0;post<6;post++) {
+    const a=post*Math.PI/3;
+    B(4.6+Math.cos(a)*2.3,Math.sin(a)*3.1,z+36,4.6+Math.cos(a)*2.3,Math.sin(a)*3.1,z+48,.32,.32,brass);
+  }
+  B(5.4,0,z+37,5.4,0,z+41.6,2,.1,glass); B(5.4,0,z+42.1,5.4,0,z+47,.1,2,glass);
+  Q(5,0,z+36,2.8,3.5,.6,brass); Q(5,0,z+48,2.8,3.5,.6,brass);
+  // An ivory blind mask, long hood and gilt book-clasp gorget.
+  E(-1,0,z+59,4.6,4.2,5.8,ink); E(2.3,0,z+58.5,3.5,3.4,4.8,bone);
+  T(5.3,-1,z+60,5.3,1,z+60,6.2,0,z+56,bone);
+  Q(5.7,0,z+59,.45,2.8,.65,black); B(5.9,0,z+56.3,5.9,0,z+54,.22,.22,brass);
+  B(-3,0,z+62,-8,0,z+72,2.0,.1,ink);
+  Q(1,0,z+52,3.5,4.1,.65,brass);
+  // The armillary remains readable as rings with empty space between them.
+  const ar=21+specialAmount*3;
+  for(let n=0;n<24;n++) {
+    const a=n*Math.PI/12+elapsed*.09,b=a+Math.PI/12;
+    B(-6,Math.cos(a)*ar,z+57+Math.sin(a)*ar,-6,Math.cos(b)*ar,z+57+Math.sin(b)*ar,.5,.5,brass);
+    const ob=a+.36,ob2=b+.36;
+    B(-6+Math.sin(ob)*7,Math.cos(ob)*17,z+57+Math.sin(ob)*16,
+      -6+Math.sin(ob2)*7,Math.cos(ob2)*17,z+57+Math.sin(ob2)*16,.32,.32,aged);
+    if(n%3===0) {
+      B(-6,Math.cos(a)*ar,z+57+Math.sin(a)*ar,-6,Math.cos(a)*(ar+2.8),z+57+Math.sin(a)*(ar+2.8),.45,.16,brass);
+      E(-5.6,Math.cos(a)*ar,z+57+Math.sin(a)*ar,.65,.65,.65,glass);
+    }
+  }
+  B(-6,-ar,z+57,-6,ar,z+57,.3,.3,brass); B(-6,0,z+57-ar,-6,0,z+57+ar,.3,.3,brass);
+  for(const side of [-1,1]) {
+    const lift=lerp(windAmount*10+specialAmount*6,-4,strikeAmount);
+    E(0,side*8,z+48,3.2,3.7,2.6,brass);
+    // Fanned manuscript pauldrons and a long narrow brocade sleeve.
+    for(let leaf=0;leaf<4;leaf++) {
+      Q(-1-leaf*1.4,side*(7.5+leaf*2),z+49-leaf*1.1,3.6,1.6,.32,leaf%2?paper:aged,side*.22);
+      B(-4-leaf*1.4,side*(7.5+leaf*2),z+49.5-leaf*1.1,1-leaf*1.4,side*(7.5+leaf*2),z+49.5-leaf*1.1,.2,.2,ink);
+    }
+    B(0,side*8,z+46,2,side*13,z+40+lift*.6,2.0,1.3,robe);
+    B(2,side*13,z+40+lift*.6,6,side*13,z+36+lift,1.3,1.0,ink);
+    T(0,side*8,z+46,6,side*13,z+36+lift,1,side*16,z+27+lift,fold);
+    E(7,side*13,z+36+lift,1.4,1.2,1.5,bone);
+  }
+  const lift=lerp(windAmount*10+specialAmount*6,-4,strikeAmount);
+  // Open folio in one hand with separate leaves and a raised spine.
+  for(const side of [-1,1]) {
+    T(11,-13,z+39+lift,11,-13+side*5,z+41+lift,17,-13+side*5,z+41+lift,ruby);
+    T(11,-13,z+39.5+lift,11,-13+side*4.7,z+41.5+lift,16.5,-13+side*4.7,z+41.5+lift,paper);
+    for(let rule=0;rule<3;rule++) B(12+rule*1.3,-13+side*1,z+40+lift,12+rule*1.3,-13+side*4,z+41.5+lift,.16,.16,aged);
+  }
+  B(11,-13,z+39+lift,17,-13,z+39+lift,.3,.3,brass);
+  // Filigree quill sceptre: a fine shaft with alternating ivory vanes.
+  B(8,13,z+4,9,13,z+72,.65,.35,brass);
+  for(let feather=0;feather<7;feather++) {
+    const zz=z+58+feather*1.7;
+    B(9,13,zz,5+feather*.48,13,zz+2.8,.65,.1,paper);
+    B(9,13,zz,11.5-feather*.25,13,zz+2.2,.5,.1,paper);
+  }
+  const count=phase>=3?6:4;
+  for(let n=0;n<count;n++) {
+    const a=elapsed*.65+n*Math.PI*2/count,r=30+specialAmount*6;
+    const x=Math.cos(a)*r,y=Math.sin(a)*r,zz=z+27+Math.sin(a*2+n)*6;
+    Q(x,y,zz,3.3,4.1,.7,n%2?ruby:ink,-a);
+    Q(x,y,zz+.8,2.9,3.7,.45,paper,-a);
+    Q(x,y,zz+1.5,3.4,4.2,.22,n%2?ruby:ink,-a);
+    B(x-3,y-3,zz+.7,x-3,y+3,zz+.7,.25,.25,brass);
+    if(isWindup||isSpecial) {
+      T(x-1,y-2,zz+3,x+3,y+2,zz+5,x-2,y+3,zz+7,paper);
+      B(x,y,zz+4,x+1,y+1,zz+6,.16,.16,ink);
+    }
+  }
 }

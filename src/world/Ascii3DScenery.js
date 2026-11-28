@@ -1,8 +1,32 @@
 import { Ascii3DBuffer, flushBakedStaticCells, clamp, lerp } from '../engine/Ascii3DRasterizer.js';
 import { matRgb } from '../entities/Ascii3DModels.js';
+import { BRIDGE_HALF_SPAN } from './WorldSketchMap.js';
 
 const propBuf = new Ascii3DBuffer(64, 64, 120, 120, false);
 const staticPropCache = new Map();
+
+export function buildExpeditionCamp3D(buf, variant = 0) {
+  const wood = matRgb(.37, .24, .13, 3), rope = matRgb(.65, .48, .25, 1);
+  const cloth = variant % 2 ? matRgb(.18, .42, .47, 1) : matRgb(.28, .38, .24, 1);
+  const hem = matRgb(.82, .60, .28, 2), lamp = matRgb(1, .72, .24, 2, .65);
+  // Open-front canvas pavilion with separate roof panels and load-bearing posts.
+  for (const x of [-25, 25]) for (const y of [-16, 16]) buf.addCapsule(x,y,0,x,y,27,1.1,.8,wood);
+  buf.addCapsule(0,-20,39,0,20,39,1.4,1.1,wood);
+  for (const side of [-1, 1]) {
+    buf.addTri(0,-21,39,0,21,39,side*30,-21,24,cloth);
+    buf.addTri(0,21,39,side*30,21,24,side*30,-21,24,cloth);
+    buf.addCapsule(side*30,-21,24,side*30,21,24,.8,.8,hem);
+    buf.addTri(side*25,-16,0,side*25,16,0,side*25,16,25,cloth);
+    buf.addTri(side*25,-16,0,side*25,16,25,side*25,-16,25,cloth);
+    buf.addCapsule(side*30,20,24,side*39,28,0,.25,.2,rope);
+  }
+  buf.addBox(0,-16,11,24,.6,11,cloth);
+  buf.addBox(-12,0,4,6,7,4,wood); buf.addBox(12,-6,3,5,6,3,wood);
+  buf.addCapsule(36,-11,0,36,-11,48,1,.7,wood);
+  buf.addTri(36,-11,47,53,-11,42,36,-11,35,cloth);
+  buf.addCapsule(-31,18,0,-31,18,24,.8,.7,wood);
+  buf.addBox(-31,18,23,2.5,2.5,3,hem); buf.addEllipsoid(-31,18,23,1.6,1.6,2,lamp);
+}
 
 export function emitPureAscii3DProp({
   renderer,
@@ -24,14 +48,24 @@ export function emitPureAscii3DProp({
   lanternPos = null,
   elapsed = 0,
   cacheKey = null,
+  windSway = 0,
   fogColor = null,
   fogAmt = 0,
   buildProp
 }) {
+  if (renderer.queueWorldObject && !renderer.drawingWorldObjects && !isReflection) {
+    const options = arguments[0];
+    renderer.queueWorldObject(worldY, () => emitPureAscii3DProp(options));
+    return;
+  }
+  cols = Math.round(cols * 1.65);
+  rows = Math.round(rows * 1.08);
+  cellScreenSize = worldSpanX / cols * 1.92 * Math.abs(toScreenX(worldX + 1) - toScreenX(worldX));
   if (cacheKey) {
+    cacheKey = `${cacheKey}_${worldX}_${worldY}_${worldZ}_${cols}_${rows}_${worldSpanX}_${worldSpanY}`;
     let baked = staticPropCache.get(cacheKey);
     if (!baked) {
-      if (staticPropCache.size > 600) staticPropCache.clear();
+      if (staticPropCache.size >= 1200) staticPropCache.delete(staticPropCache.keys().next().value);
       propBuf.resize(cols, rows, worldSpanX, worldSpanY, isReflection);
       buildProp(propBuf);
       baked = propBuf.bakeStaticCells(worldX, worldY, worldZ);
@@ -50,7 +84,7 @@ export function emitPureAscii3DProp({
       rimColor,
       lanternPos,
       mirrorClipCheck,
-      elapsed
+      elapsed, windSway, fogColor, fogAmt
     });
     return;
   }
@@ -178,6 +212,7 @@ export function buildFortressGate3D(buf) {
 export function buildTree3D(buf, t, elapsed) {
   const sc = t.scale || 1.0;
   const sway = Math.sin(elapsed * 1.55 + t.x * 0.03) * 1.6 * sc;
+  const variant = Math.sin(t.x * 0.039 + t.y * 0.071);
   const barkDark = t.kind === 'autumn' ? matRgb(0.32, 0.18, 0.12, 8) : matRgb(0.30, 0.22, 0.14, 8);
   const barkLit = matRgb(0.42, 0.30, 0.20, 8);
 
@@ -185,6 +220,11 @@ export function buildTree3D(buf, t, elapsed) {
   buf.addCapsule(0, 0, 1, sway * 0.18, 0, 23 * sc, 3.2 * sc, 1.7 * sc, barkDark);
   buf.addCapsule(-2.2 * sc, 0, 0.5, 0, 0, 5.5 * sc, 1.8 * sc, 1.2 * sc, barkDark);
   buf.addCapsule( 2.2 * sc, 0, 0.5, 0, 0, 5.5 * sc, 1.8 * sc, 1.2 * sc, barkLit);
+  for (let i = 0; i < 3; i++) {
+    const a = i * Math.PI * 2 / 3 + variant;
+    buf.addCapsule(Math.cos(a) * 7 * sc, Math.sin(a) * 6 * sc, 0.5,
+      Math.cos(a) * 1.4 * sc, Math.sin(a) * 1.4 * sc, 6 * sc, 0.7 * sc, 1.6 * sc, barkDark);
+  }
 
   if (t.kind === 'dead') {
     const snag = matRgb(0.34, 0.34, 0.38, 8);
@@ -195,30 +235,42 @@ export function buildTree3D(buf, t, elapsed) {
   }
 
   if (t.kind === 'pine') {
-    const pineDark = matRgb(0.14, 0.42, 0.22, 5);
-    const pineMid = matRgb(0.20, 0.60, 0.30, 5);
-    const pineTip = matRgb(0.30, 0.76, 0.40, 5);
-    buf.addEllipsoid(sway * 0.25, 0, 22 * sc, 17 * sc, 15 * sc, 5.2 * sc, pineDark);
-    buf.addEllipsoid(sway * 0.40, 0, 30 * sc, 14 * sc, 12.5 * sc, 5.0 * sc, pineMid);
-    buf.addEllipsoid(sway * 0.58, 0, 38 * sc, 10.5 * sc, 9.5 * sc, 4.8 * sc, pineMid);
-    buf.addEllipsoid(sway * 0.76, 0, 46 * sc, 7.0 * sc, 6.2 * sc, 4.5 * sc, pineTip);
-    buf.addEllipsoid(sway * 0.92, 0, 53 * sc, 3.8 * sc, 3.4 * sc, 4.0 * sc, pineTip);
+    const pineDark = matRgb(0.10, 0.25, 0.19, 5);
+    const pineMid = matRgb(0.17, 0.39, 0.27, 5);
+    const pineTip = matRgb(0.27, 0.47, 0.32, 5);
+    for (let level = 0; level < 7; level++) {
+      const height = (21 + level * 5) * sc;
+      const spread = (18 - level * 2.3) * sc;
+      for (let branch = 0; branch < 4; branch++) {
+        const angle = branch * Math.PI * .5 + level * 1.93;
+        const x = Math.cos(angle) * spread * .58 + sway * level / 7;
+        const y = Math.sin(angle) * spread * .48;
+        buf.addCapsule(0, 0, height + sc, x, y, height - 3 * sc, .7 * sc, .3 * sc, barkDark);
+        buf.addEllipsoid(x, y, height, Math.max(2.2, spread * .58), Math.max(2, spread * .43), (3 + level * .16) * sc, branch % 3 === 0 ? pineDark : branch % 3 === 1 ? pineMid : pineTip);
+      }
+    }
     return;
   }
 
   if (t.kind === 'willow') {
-    const wDark = matRgb(0.16, 0.46, 0.30, 5);
-    const wMid = matRgb(0.24, 0.62, 0.42, 5);
-    const wTip = matRgb(0.34, 0.74, 0.50, 5);
+    const wDark = matRgb(0.13, 0.32, 0.24, 5);
+    const wMid = matRgb(0.20, 0.47, 0.34, 5);
+    const wTip = matRgb(0.31, 0.58, 0.40, 5);
     buf.addCapsule(sway * 0.15, 0, 18 * sc, -8 * sc + sway * 0.4, 2 * sc, 30 * sc, 1.8 * sc, 1.0 * sc, barkDark);
     buf.addCapsule(sway * 0.15, 0, 18 * sc,  8 * sc + sway * 0.4, -2 * sc, 30 * sc, 1.8 * sc, 1.0 * sc, barkLit);
-    for (let i = 0; i < 6; i++) {
-      const a = (i / 6) * Math.PI * 2;
-      const fx = Math.cos(a) * 11.5 * sc + sway * 0.6;
-      const fy = Math.sin(a) * 8.5 * sc;
-      buf.addCapsule(fx * 0.7, fy * 0.7, 36 * sc, fx * 1.15, fy * 1.15, 13 * sc, 2.8 * sc, 1.6 * sc, i % 2 === 0 ? wDark : wMid);
+    for (let i = 0; i < 10; i++) {
+      const a = (i / 10) * Math.PI * 2 + variant * 0.2;
+      const fx = Math.cos(a) * (12.5 + variant * 1.8) * sc + sway * 0.6;
+      const fy = Math.sin(a) * 10 * sc;
+      const endZ = (12 + (i % 3) * 3 + variant) * sc;
+      buf.addCapsule(fx * 0.2, fy * 0.2, 31 * sc, fx, fy, 34 * sc, 0.9 * sc, 0.35 * sc, barkLit);
+      buf.addEllipsoid(fx * 0.8, fy * 0.8, 34 * sc, 5.8 * sc, 4.6 * sc, 3.5 * sc, i % 2 ? wMid : wTip);
+      buf.addCapsule(fx, fy, 32 * sc, fx * 1.22 + sway * 0.25, fy * 1.2, endZ,
+        1.6 * sc, 0.4 * sc, i % 2 === 0 ? wDark : wMid);
+      if (i % 2 === 0) buf.addCapsule(fx * 0.85, fy * 0.85, 32 * sc,
+        fx * 1.12 - 2 * sc, fy * 1.16, endZ + 3 * sc, 0.8 * sc, 0.2 * sc, wTip);
     }
-    buf.addEllipsoid(sway * 0.6, 0, 39 * sc, 14 * sc, 12 * sc, 8.0 * sc, wTip);
+    buf.addEllipsoid(sway * 0.6, 0, 38 * sc, 12.5 * sc, 10.5 * sc, 6 * sc, wTip);
     return;
   }
 
@@ -227,9 +279,9 @@ export function buildTree3D(buf, t, elapsed) {
   buf.addCapsule(sway * 0.15, 0, 18 * sc,  9 * sc + sway * 0.35, -3 * sc, 30 * sc, 1.8 * sc, 1.0 * sc, barkLit);
 
   const isAut = t.kind === 'autumn';
-  const leafDark = isAut ? matRgb(0.56, 0.18, 0.06, 5) : matRgb(0.14, 0.44, 0.20, 5);
-  const leafMid  = isAut ? matRgb(0.72, 0.28, 0.08, 5) : matRgb(0.22, 0.62, 0.26, 5);
-  const leafTop  = isAut ? matRgb(0.84, 0.40, 0.12, 5) : matRgb(0.34, 0.78, 0.34, 5);
+  const leafDark = isAut ? matRgb(0.40, 0.20, 0.08, 5) : matRgb(0.12, 0.29, 0.18, 5);
+  const leafMid  = isAut ? matRgb(0.54, 0.31, 0.12, 5) : matRgb(0.19, 0.42, 0.25, 5);
+  const leafTop  = isAut ? matRgb(0.65, 0.42, 0.19, 5) : matRgb(0.28, 0.52, 0.32, 5);
 
   const lobes = [
     [-11, -3, 31, 11.5, 9.5, 6.8, leafDark],
@@ -239,7 +291,10 @@ export function buildTree3D(buf, t, elapsed) {
     [  0,  0, 41, 13.0, 11.2, 7.6, leafTop]
   ];
   for (const [lx, ly, lz, rx, ry, rz, m] of lobes) {
-    buf.addEllipsoid(lx * sc + sway * 0.55, ly * sc, lz * sc, rx * sc, ry * sc, rz * sc, m);
+    buf.addEllipsoid(lx * sc + sway * 0.55, ly * sc, (lz + variant * lx * 0.18) * sc,
+      rx * sc * (1 + variant * 0.08), ry * sc, rz * sc, m);
+    buf.addEllipsoid((lx * 1.28 + 1.5) * sc + sway * 0.7, ly * 1.18 * sc,
+      (lz - 3.5 + variant * 2) * sc, rx * 0.45 * sc, ry * 0.48 * sc, rz * 0.64 * sc, leafDark);
   }
 }
 
@@ -247,15 +302,20 @@ export function buildTree3D(buf, t, elapsed) {
  * 4. 3D Stratified Boulder / Cliff Formation + Sunlit Moss Cap!
  */
 export function buildBoulder3D(buf, rx, ry, hasMoss, isAutumn) {
-  const stoneMain = isAutumn ? matRgb(0.72, 0.32, 0.18, 3) : matRgb(0.60, 0.70, 0.82, 3);
-  const stoneRim = isAutumn ? matRgb(0.90, 0.44, 0.24, 3) : matRgb(0.84, 0.92, 1.00, 3);
-  const moss = matRgb(0.32, 0.84, 0.34, 5);
+  const stoneMain = isAutumn ? matRgb(0.38, 0.25, 0.18, 3) : matRgb(0.26, 0.31, 0.33, 3);
+  const stoneRim = isAutumn ? matRgb(0.52, 0.35, 0.24, 3) : matRgb(0.47, 0.51, 0.52, 3);
+  const moss = matRgb(0.19, 0.40, 0.24, 5);
   const hZ = ry * 1.38;
 
-  buf.addEllipsoid(0, 0, hZ * 0.46, rx * 1.12, ry * 1.05, hZ * 0.80, stoneMain);
-  buf.addEllipsoid(rx * 0.28, -ry * 0.18, hZ * 0.80, rx * 0.72, ry * 0.68, hZ * 0.64, stoneRim);
+  // Broad broken strata give each rock planar faces and a readable silhouette.
+  buf.addBox(0, 0, hZ * 0.28, rx * 0.86, ry * 0.80, hZ * 0.28, stoneMain, 0.12);
+  buf.addBox(rx * 0.12, -ry * 0.08, hZ * 0.67, rx * 0.68, ry * 0.66, hZ * 0.23, stoneRim, -0.16);
+  buf.addBox(-rx * 0.14, ry * 0.03, hZ * 0.93, rx * 0.48, ry * 0.53, hZ * 0.12, stoneMain, 0.22);
+  buf.addEllipsoid(-rx * 0.76, ry * 0.32, hZ * 0.16, rx * 0.46, ry * 0.44, hZ * 0.21, stoneMain);
   if (hasMoss) {
-    buf.addEllipsoid(-rx * 0.16, -ry * 0.12, hZ * 1.08, rx * 0.62, ry * 0.58, hZ * 0.28, moss);
+    buf.addEllipsoid(-rx * 0.16, -ry * 0.12, hZ * 1.04, rx * 0.47, ry * 0.43, hZ * 0.07, moss);
+    buf.addCapsule(-rx * 0.55, -ry * 0.1, hZ * 0.72, -rx * 0.68, ry * 0.12,
+      hZ * 0.39, rx * 0.13, rx * 0.07, moss);
   }
 }
 
@@ -263,21 +323,32 @@ export function buildBoulder3D(buf, rx, ry, hasMoss, isAutumn) {
  * 5. Ancient Arched Stone River Bridge with Parapets & 4 Glowing Corner Lanterns!
  */
 export function buildBridge3D(buf) {
-  const deckStone = matRgb(0.48, 0.52, 0.58, 3);
-  const railStone = matRgb(0.68, 0.72, 0.78, 3);
-  const ember = matRgb(1.0, 0.76, 0.24, 2, 0.95);
+  const deckStone = matRgb(0.43, 0.48, 0.52, 3);
+  const railStone = matRgb(0.62, 0.66, 0.68, 3);
+  const darkStone = matRgb(0.29, 0.34, 0.37, 3);
+  const iron = matRgb(0.24, 0.26, 0.25, 2);
+  const ember = matRgb(1.0, 0.66, 0.22, 2, 0.75);
 
-  for (let i = -4; i <= 4; i++) {
-    const bx = i * 10;
-    const archZ = Math.max(0, Math.cos((bx / 48) * Math.PI * 0.5)) * 10;
-    buf.addBox(bx, 0, archZ * 0.5 + 1.5, 6, 17, archZ * 0.5 + 2.0, deckStone, 0);
-    buf.addBox(bx, -17, archZ + 6, 5.5, 2.2, 4.0, railStone, 0);
-    buf.addBox(bx, 17, archZ + 6, 5.5, 2.2, 4.0, railStone, 0);
+  // The slab tops and getWalkZ use exactly the same arch, including the banks.
+  for (let i = -8; i <= 8; i++) {
+    const bx = i * 10.5;
+    const deckZ = 18 + Math.cos((bx / BRIDGE_HALF_SPAN) * Math.PI * 0.5) * 12;
+    buf.addBox(bx, 0, deckZ - 2, 5.5, 22, 2, i % 3 ? deckStone : railStone);
+    for (const side of [-1, 1]) {
+      const y = side * 23.5;
+      buf.addBox(bx, y, deckZ + 3.5, 5.5, 2.2, 3.5, deckStone);
+      buf.addBox(bx, y, deckZ + 7.8, 5.5, 3.0, 1.2, railStone);
+      // Voussoirs under the deck form a shallow open arch over the current.
+      buf.addBox(bx, y, deckZ - 5.4, 5.4, 3.0, 1.8, i % 2 ? railStone : darkStone);
+    }
   }
-  for (const ex of [-43, 43]) {
-    for (const ey of [-18, 18]) {
-      buf.addCylinderRing(ex, ey, 3, 14, 3.0, 0, railStone);
-      buf.addEllipsoid(ex, ey, 16, 2.6, 2.6, 2.6, ember);
+  for (const ex of [-82, 82]) {
+    for (const ey of [-25, 25]) {
+      buf.addBox(ex, ey, 9, 8, 7, 9, darkStone);
+      buf.addCylinderRing(ex, ey, 19, 34, 3.1, 0, railStone);
+      buf.addBox(ex, ey, 36.5, 4.2, 4.2, 3.2, iron);
+      buf.addEllipsoid(ex, ey, 36.5, 2.3, 2.3, 2.4, ember);
+      buf.addBox(ex, ey, 40.4, 5, 5, 0.8, railStone);
     }
   }
 }
@@ -288,10 +359,31 @@ export function buildBridge3D(buf) {
 export function buildPillar3D(buf, variant = 'bastion') {
   const stone = variant === 'crypt' ? matRgb(0.42, 0.38, 0.56, 3) : variant === 'wyrm' ? matRgb(0.62, 0.64, 0.7, 3) : matRgb(0.56, 0.64, 0.72, 3);
   const flame = variant === 'crypt' ? matRgb(0.45, 0.92, 0.85, 2, 0.95) : variant === 'wyrm' ? matRgb(1.0, 0.42, 0.18, 2, 0.95) : matRgb(1.0, 0.68, 0.2, 2, 0.95);
-  buf.addCylinderRing(0, 0, 0, 6, 9, 0, stone);
-  buf.addCylinderRing(0, 0, 6, 32, 5.8, 0, stone);
-  buf.addCylinderRing(0, 0, 30, 35, 8.2, 0, stone);
-  buf.addEllipsoid(0, 0, 38, 3.4, 3.4, 3.4, flame);
+  const dark = matRgb(stone.r * 0.66, stone.g * 0.66, stone.b * 0.66, 3);
+  buf.addBox(0, 0, 2, 9.5, 9.5, 2, dark, 0.16);
+  buf.addBox(0, 0, 5, 7.8, 7.8, 1.2, stone, 0.16);
+  if (variant === 'wyrm') {
+    buf.addBox(0, 0, 19, 5.2, 5.2, 12.5, dark, 0.28);
+    for (let i = 0; i < 3; i++) {
+      const a = i * Math.PI * 2 / 3;
+      const x = Math.cos(a), y = Math.sin(a);
+      buf.addCapsule(x * 5, y * 5, 24, x * 9, y * 9, 36, 1.8, 0.35, stone);
+    }
+    buf.addEllipsoid(0, 0, 34, 2.7, 2.7, 5.0, flame);
+  } else if (variant === 'crypt') {
+    buf.addCylinderRing(0, 0, 6, 30, 5.3, 0, dark);
+    for (const side of [-1, 1]) for (let z = 13; z <= 25; z += 6) {
+      buf.addCapsule(side * 3.5, 3, z + 2, side * 7.5, 0, z, 1.0, 0.6, stone);
+    }
+    buf.addEllipsoid(0, 0, 33, 5.4, 4.3, 5.2, stone);
+    for (const x of [-2.4, 2.4]) buf.addEllipsoid(x, 3.8, 34, 1.1, 0.7, 1.3, flame);
+    buf.addEllipsoid(0, 0, 41, 2.6, 2.6, 4.2, flame);
+  } else {
+    buf.addCylinderRing(0, 0, 6, 32, 5.8, 0, stone);
+    for (const z of [11, 24]) buf.addCylinderRing(0, 0, z, z + 1.6, 6.7, 0, dark);
+    buf.addBox(0, 0, 33, 7.8, 7.8, 2, stone, 0.16);
+    buf.addEllipsoid(0, 0, 39, 3.0, 3.0, 4.2, flame);
+  }
 }
 
 /**
@@ -322,24 +414,53 @@ export function buildDestructible3D(buf, d) {
  * 8. Shattered Pale Citadel Horizon Landmark (Far North Reachable Skyline!)
  */
 export function buildCitadelHorizon3D(buf, elapsed) {
-  const paleStone = matRgb(0.76, 0.82, 0.9, 3);
-  const darkStone = matRgb(0.36, 0.4, 0.48, 3);
-  const goldSpire = matRgb(0.95, 0.78, 0.34, 2, 0.25);
-  const runeGlow = matRgb(0.5, 0.88, 1.0, 2, 0.88);
+  const paleStone = matRgb(0.67, 0.73, 0.80, 3);
+  const darkStone = matRgb(0.29, 0.34, 0.41, 3);
+  const goldSpire = matRgb(0.72, 0.59, 0.31, 2, 0.14);
+  const runeGlow = matRgb(0.42, 0.69, 0.82, 6, 0.55);
+  const recess = matRgb(0.10, 0.15, 0.21, 3);
 
-  // Twin flanking bastion spires + central shattered keep crown
+  // A stepped foundation anchors the silhouette; broken wings differ in height.
+  buf.addBox(0, -8, 3, 94, 36, 3, darkStone);
+  buf.addBox(0, -8, 7, 89, 32, 1.4, paleStone);
   buf.addCylinderRing(-64, -12, 0, 74, 22, 14, darkStone, { crenels: 8, crenelH: 6 });
-  buf.addCylinderRing(64, -12, 0, 74, 22, 14, darkStone, { crenels: 8, crenelH: 6 });
+  buf.addCylinderRing(64, -12, 0, 65, 22, 14, darkStone, { crenels: 7, crenelH: 7 });
   buf.addCylinderRing(0, -18, 0, 102, 34, 22, paleStone, { crenels: 10, crenelH: 7, archGapAngle: 1.57, archGapWidth: 0.4, archMaxZ: 28 });
 
+  for (const side of [-1, 1]) {
+    const x = side * 64, towerTop = side < 0 ? 74 : 65;
+    for (const z of [16, 42, towerTop - 10]) buf.addCylinderRing(x, -12, z, z + 2.1, 22.8, 14, paleStone);
+    // Recessed lancet windows and narrow illuminated tracery on the near faces.
+    buf.addBox(x, 10.2, 47, 3.1, 0.7, 8.8, recess);
+    buf.addBox(x, 11.0, 47, 0.7, 0.45, 7.6, runeGlow);
+    buf.addTri(x - 3.1, 11.1, 55.5, x + 3.1, 11.1, 55.5, x, 11.1, 61, paleStone);
+    buf.addBox(side * 31, -1, 34, 3.2, 7, 28, darkStone);
+    buf.addCapsule(side * 44, 12, 7, side * 31, -1, 58, 4.2, 2.0, paleStone);
+    buf.addCapsule(side * 77, -13, towerTop - 2, side * 73, -13, towerTop + 21, 3.1, 0.4, goldSpire);
+  }
+  for (const z of [24, 58, 88]) buf.addCylinderRing(0, -18, z, z + 2.2, 34.6, 22, darkStone);
+  for (const x of [-13, 13]) {
+    buf.addBox(x, 14.0, 60, 3.5, 0.8, 13, recess);
+    buf.addBox(x, 15.0, 60, 0.75, 0.4, 11, runeGlow);
+    buf.addTri(x - 3.5, 15, 73, x + 3.5, 15, 73, x, 15, 80, darkStone);
+  }
+
   // Broken spanning viaduct arches between towers
-  buf.addBox(-38, -14, 46, 22, 7, 5, paleStone, 0);
-  buf.addBox(38, -14, 46, 22, 7, 5, paleStone, 0);
+  buf.addBox(-41, -14, 46, 18, 7, 4, paleStone, 0);
+  buf.addBox(43, -14, 46, 16, 7, 4, paleStone, 0);
+  for (const x of [-49, -37, 39, 51]) buf.addBox(x, -8, 52, 2.2, 2.4, 3.5, darkStone);
   buf.addBox(0, -18, 92, 14, 14, 5, goldSpire, 0.78);
 
   // Floating Astral Crystal & Orbiting Runes above Shattered Crown
   const hover = Math.sin(elapsed * 2.2) * 3.5;
-  buf.addEllipsoid(0, -18, 118 + hover, 7.5, 7.5, 11.5, runeGlow);
+  const crystalZ = 122 + hover;
+  for (let i = 0; i < 4; i++) {
+    const a = i * Math.PI * 0.5, b = (i + 1) * Math.PI * 0.5;
+    const ax = Math.cos(a) * 7.5, ay = -18 + Math.sin(a) * 7.5;
+    const bx = Math.cos(b) * 7.5, by = -18 + Math.sin(b) * 7.5;
+    buf.addTri(ax, ay, crystalZ, bx, by, crystalZ, 0, -18, crystalZ + 16, runeGlow);
+    buf.addTri(ax, ay, crystalZ, bx, by, crystalZ, 0, -18, crystalZ - 10, runeGlow);
+  }
   for (let i = 0; i < 4; i++) {
     const a = elapsed * 1.4 + (i * Math.PI) / 2;
     buf.addBox(Math.cos(a) * 26, -18 + Math.sin(a) * 20, 114 + Math.sin(elapsed * 3 + i) * 3, 2.5, 2.5, 5.5, goldSpire, a);

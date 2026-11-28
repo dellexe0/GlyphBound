@@ -1178,31 +1178,34 @@ export function drawAdventurerStencil(ctx, p, elapsed, isReflection = false) {
  * Interactive 360° Rotatable ASCII Turntable for `CRAFT • Look` (Download(1).mp4!)
  */
 export function renderCraftPreviewScene(renderer, width, height, yawAngle, zoomScale, build, elapsed) {
-  renderer.resize(width, height);
+  if (renderer.width !== width || renderer.height !== height) renderer.resize(width, height);
   renderer.beginFrame();
   const mat = build.computed.armorMaterial || { hex: '#86909c', trim: '#f1f5f9', swordFx: 'steel', halo: false };
   const cx = width * 0.5;
-  const cy = height * 0.58;
+  const focus = { Helm: -23, Shoulders: -16, Chest: -13, Gloves: -11, Legs: -5, Boots: 0 }[build.craftFocusSlot];
+  const focused = focus !== undefined;
+  const cy = height * (focused ? .5 : .86);
   const gScale = zoomScale;
-  const scalePx = zoomScale * (width / 190);
+  const scalePx = zoomScale * height / (focused ? 23 : 52);
 
   // Render genuine 360° 3D Knight model rotating smoothly on yawAngle!
   emitPureAscii3DSprite({
     renderer,
     toScreenX: (wx) => cx + wx * scalePx,
-    toScreenY: (wy) => cy + wy * scalePx,
+    toScreenY: (wy) => cy + (wy - (focus || 0)) * scalePx,
     worldX: 0,
     worldY: 0,
     worldZ: 0,
     cols: 68,
     rows: 68,
-    worldSpan: 56,
+    worldSpan: focused ? 28 : 72,
     cellScreenSize: 4.4 * (width / 420) * (zoomScale / 1.4),
     alphaMult: 0.99,
     rimColor: mat.halo ? [1.0, 0.72, 0.28] : [0.75, 0.88, 1.0],
     lanternPos: { x: 45, y: 35, z: 32 },
     elapsed,
-    buildModel: (buf) =>
+    buildModel: (buf) => {
+      if (focused) buf.originY = focus - 14;
       buildHeroKnight3D(buf, {
         facing: 'right',
         isMounted: false,
@@ -1216,7 +1219,8 @@ export function renderCraftPreviewScene(renderer, width, height, yawAngle, zoomS
         elapsed,
         showMountBody: false,
         showRiderBody: true
-      })
+      });
+    }
   });
 
   // Glowing Crown Halo & Emberstone / Moonsteel Sparks orbiting head & sword (Download(1).mp4!)

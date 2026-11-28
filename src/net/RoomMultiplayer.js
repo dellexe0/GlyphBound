@@ -3,7 +3,9 @@
  * Zero Node polyfills (no Buffer, no process), tiny footprint, works identically on Desktop & Mobile browsers.
  */
 
+import { WORLD_SIZE } from '../world/WorldSketchMap.js';
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const coordinate = value => Number.isFinite(value) && Math.abs(value) <= WORLD_SIZE;
 const BROKERS = [
   'wss://broker.emqx.io:8084/mqtt',
   'wss://broker.hivemq.com:8884/mqtt'
@@ -122,6 +124,9 @@ export class RoomMultiplayer {
     this.roomCode = '';
     this.myId = 'p_' + Math.random().toString(36).slice(2, 9);
     this.myName = 'Knight';
+    this.hostId = null;
+    this.onGame = () => {};
+    this._session = 0;
     this.realmSeed = 842109;
 
     this.remoteMap = new Map();
@@ -133,6 +138,7 @@ export class RoomMultiplayer {
     this._connected = false;
     this._rxBuf = new Uint8Array(0);
     this._pktId = 1;
+    this._stateSeq = 0;
   }
 
   _clearTimer() {
@@ -143,6 +149,8 @@ export class RoomMultiplayer {
   }
 
   disconnect() {
+    this._session++;
+    this.hostId = null;
     this._clearTimer();
     this._connected = false;
     if (this.bc) {
@@ -150,6 +158,7 @@ export class RoomMultiplayer {
       this.bc = null;
     }
     if (this.ws) {
+      this.ws.onclose = this.ws.onerror = this.ws.onmessage = null;
       try { this.ws.close(); } catch {}
       this.ws = null;
     }
@@ -163,10 +172,12 @@ export class RoomMultiplayer {
   createRoom(seed, playerName = 'Knight') {
     this.disconnect();
     this.isHost = true;
+    this.hostId = this.myId;
     this.realmSeed = seed;
     this.myName = (playerName || 'Knight').slice(0, 14);
-    this.roomCode = generateRoomCode(5);
-    this._connectToRoom(this.roomCode, 0);
+    const broker = Math.floor(Math.random() * BROKERS.length);
+    this.roomCode = generateRoomCode(5) + broker;
+    this._connectToRoom(this.roomCode, broker);
     return this.roomCode;
   }
 
@@ -181,11 +192,16 @@ export class RoomMultiplayer {
     this.isHost = false;
     this.myName = (playerName || 'Knight').slice(0, 14);
     this.roomCode = clean;
-    this._connectToRoom(clean, 0);
+    const broker = clean.length === 6 && /^[01]$/.test(clean.slice(-1)) ? Number(clean.slice(-1)) : 0;
+    this._connectToRoom(clean, broker);
     return true;
   }
 
   _connectToRoom(code, brokerIdx) {
+    const session = this._session;
+    // A broker suffix keeps every device on the same relay. Independent
+    // fallback would silently split a room between unrelated MQTT brokers.
+    const canFallback = code.length !== 6;
     this.onStatus('connecting', code);
     this._initBroadcastChannel(code);
 
@@ -195,7 +211,8 @@ export class RoomMultiplayer {
 
     this._clearTimer();
     this._connectTimer = setTimeout(() => {
-      if (!this._connected && brokerIdx + 1 < BROKERS.length) {
+      if (session !== this._session) return;
+      if (!this._connected && canFallback && brokerIdx + 1 < BROKERS.length) {
         if (this.ws) {
           try { this.ws.close(); } catch {}
           this.ws = null;
@@ -214,11 +231,13 @@ export class RoomMultiplayer {
       this._rxBuf = new Uint8Array(0);
 
       ws.onopen = () => {
+        if (this.ws !== ws || session !== this._session) return;
         const cid = `ashen_${this.myId}_${Math.random().toString(16).slice(2, 6)}`;
         ws.send(mqttConnectPacket(cid));
       };
 
       ws.onmessage = (ev) => {
+        if (this.ws !== ws || session !== this._session) return;
         const chunk = new Uint8Array(ev.data);
         this._rxBuf = concatBytes(this._rxBuf, chunk);
         const { msgs, rest } = parseMqttPackets(this._rxBuf);
@@ -246,11 +265,19 @@ export class RoomMultiplayer {
       };
 
       ws.onerror = () => {
-        if (!this._connected && brokerIdx + 1 < BROKERS.length) {
+        if (this.ws !== ws || session !== this._session) return;
+        if (!this._connected && canFallback && brokerIdx + 1 < BROKERS.length) {
           this._clearTimer();
           try { ws.close(); } catch {}
           this._connectToRoom(code, brokerIdx + 1);
         }
+      };
+      ws.onclose = () => {
+        if (this.ws !== ws || session !== this._session || !this._connected) return;
+        this._connected = false;
+        this.onStatus('connecting', code);
+        this._clearTimer();
+        this._connectTimer = setTimeout(() => { if (session === this._session) this._connectToRoom(code, brokerIdx); }, 2000);
       };
     } catch {
       this._clearTimer();
@@ -260,12 +287,14 @@ export class RoomMultiplayer {
 
   _initBroadcastChannel(code) {
     if (this.bc || typeof BroadcastChannel === 'undefined') return;
-    this.bc = new BroadcastChannel(`ashen-ascii-room-${code}`);
-    this.bc.onmessage = (ev) => {
+    const channel = new BroadcastChannel(`ashen-ascii-room-${code}`), session = this._session;
+    this.bc = channel;
+    channel.onmessage = (ev) => {
+      if (this.bc !== channel || this._session !== session || this.roomCode !== code) return;
       const msg = ev.data;
       if (!msg || msg.senderId === this.myId) return;
       if (msg.type === 'hello' && this.isHost) {
-        this.bc.postMessage({ type: 'meta', senderId: this.myId, seed: this.realmSeed });
+        this.bc.postMessage({ type: 'meta', senderId: this.myId, hostId: this.myId, seed: this.realmSeed });
       } else {
         this._handleIncoming(msg);
       }
@@ -277,8 +306,13 @@ export class RoomMultiplayer {
 
   _handleIncoming(msg) {
     if (!msg || !msg.type) return;
+    if (msg.type === 'game') { this.onGame(msg); return; }
     if (msg.type === 'meta' && !this.isHost) {
-      if (msg.seed && msg.seed !== this.realmSeed) {
+      const hostId = msg.hostId || msg.senderId;
+      if (typeof hostId !== 'string' || !hostId.length || hostId.length > 80 || !Number.isFinite(msg.seed)) return;
+      this.hostId = hostId;
+      if (this.bc) this.onStatus('guest', this.roomCode, this.remoteMap.size + 1);
+      if (msg.seed !== this.realmSeed) {
         this.realmSeed = msg.seed;
         this.onRealmSync(msg.seed);
       }
@@ -287,14 +321,35 @@ export class RoomMultiplayer {
         this.ws.send(mqttPublishPacket(`ashen-ascii/v1/room/${this.roomCode}/meta`, JSON.stringify({ type: 'meta', seed: this.realmSeed, hostId: this.myId }), false));
       } catch {}
     } else if (msg.type === 'state' && msg.state) {
-      const st = msg.state;
-      if (!st.id || st.id === this.myId) return;
-      const had = this.remoteMap.has(st.id);
-      st._seenAt = performance.now();
+      const incoming = msg.state;
+      if (typeof incoming !== 'object' || Array.isArray(incoming) || typeof incoming.id !== 'string'
+        || !incoming.id.length || incoming.id.length > 80 || incoming.id === this.myId
+        || (msg.senderId && msg.senderId !== incoming.id) || !coordinate(incoming.x) || !coordinate(incoming.y)) return;
+      const previous = this.remoteMap.get(incoming.id);
+      const seq = Number.isSafeInteger(msg.seq) && msg.seq >= 0 ? msg.seq : null;
+      if (previous?._seq !== undefined && (seq === null || seq <= previous._seq)) return;
+      const st = { ...incoming, _seenAt: performance.now() };
+      delete st._seq;
+      if (seq !== null) st._seq = seq;
+      st.name = typeof incoming.name === 'string' ? incoming.name.slice(0, 32) : 'Knight';
+      st.scene = incoming.scene === 'archive' ? 'archive' : 'surface';
+      for (const key of ['yaw', 'z', 'slash', 'lv', 'hp']) if (st[key] !== undefined && !Number.isFinite(st[key])) delete st[key];
+      if (typeof st.moving !== 'boolean') st.moving = false;
+      if (typeof st.mounted !== 'boolean') st.mounted = false;
+      const had = !!previous;
       this.remoteMap.set(st.id, st);
       if (!had) {
         this.onStatus(this.isHost ? 'host' : 'guest', this.roomCode, this.remoteMap.size + 1);
       }
+    }
+  }
+
+  sendGame(data) {
+    if (!this.roomCode) return;
+    const message = { ...data, type: 'game', senderId: this.myId };
+    if (this.bc) { try { this.bc.postMessage(message); } catch {} }
+    if (this.ws && this._connected && this.ws.readyState === 1 && this.ws.bufferedAmount < 256000) {
+      try { this.ws.send(mqttPublishPacket('ashen-ascii/v1/room/' + this.roomCode + '/state', JSON.stringify(message))); } catch {}
     }
   }
 
@@ -320,7 +375,9 @@ export class RoomMultiplayer {
     if (nowMs - this.lastSendTime >= 55) {
       this.lastSendTime = nowMs;
       const myPacket = { ...localState, id: this.myId, name: this.myName };
-      const stateMsg = { type: 'state', senderId: this.myId, state: myPacket };
+      // BC and MQTT carry the same sequence: a slower transport cannot rewind
+      // a newer position already delivered over the other channel.
+      const stateMsg = { type: 'state', senderId: this.myId, seq: ++this._stateSeq, state: myPacket };
 
       if (this.bc) {
         try { this.bc.postMessage(stateMsg); } catch {}

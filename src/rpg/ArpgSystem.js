@@ -42,6 +42,9 @@ export const ARCHETYPES = {
     agility: 10,
     fortitude: 14
   },
+  berserker: { id: 'berserker', name: 'Ash Berserker', desc: 'Heavy strikes and blood fury.', might: 19, agility: 10, fortitude: 9 },
+  bulwark: { id: 'bulwark', name: 'Iron Bulwark', desc: 'A stalwart defender with deep armor.', might: 11, agility: 7, fortitude: 21 },
+  assassin: { id: 'assassin', name: 'Veil Assassin', desc: 'Swift blades, critical strikes and evasive movement.', might: 11, agility: 20, fortitude: 7 },
   stalker: {
     id: 'stalker',
     name: 'Ash Stalker',
@@ -329,7 +332,7 @@ export function formatItemMods(item) {
 
 export class ArpgBuild {
   constructor(archetypeId = 'knight') {
-    this.archetypeId = archetypeId;
+    this.archetypeId = ARCHETYPES[archetypeId] ? archetypeId : 'knight';
     const arch = ARCHETYPES[archetypeId] || ARCHETYPES.knight;
     this.level = 1;
     this.xp = 0;
