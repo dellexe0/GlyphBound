@@ -14,7 +14,8 @@ function recorder() {
     drawOccluder(...args) { masks.push(args); }
   } };
 }
-function sprite({ detail = 0, zoom = 3, mirror = false, mounted = false, elapsed = 0 } = {}) {
+function sprite({ detail = 0, zoom = 3, mirror = false, mounted = false, elapsed = 0,
+  pose = {}, beforeBuild = null, afterBuild = null } = {}) {
   const record = recorder();
   let grid;
   const frame = mounted ? HERO_MODEL_FRAMES.mounted : HERO_MODEL_FRAMES.foot;
@@ -22,8 +23,11 @@ function sprite({ detail = 0, zoom = 3, mirror = false, mounted = false, elapsed
     cols: frame.cols, rows: frame.rows, worldSpan: frame.span, enableMultiSize: true,
     surfaceDetail: detail, isReflection: mirror, elapsed,
     buildModel(buffer) {
-      buildHeroKnight3D(buffer, { ...foot, isMounted: mounted, showMountBody: mounted, elapsed });
+      beforeBuild?.(buffer);
+      buildHeroKnight3D(buffer, { ...foot, isMounted: mounted, showMountBody: mounted, elapsed, ...pose });
+      afterBuild?.(buffer);
       grid = { cols: buffer.cols, rows: buffer.rows, stepX: buffer.stepX, stepY: buffer.stepY,
+        span: frame.span, originX: buffer.originX, originY: buffer.originY,
         occupied: Array.from(buffer.depth.subarray(0, buffer.len), depth => depth < 1e8),
         baked: buffer.bakeStaticCells() };
     }
@@ -31,18 +35,18 @@ function sprite({ detail = 0, zoom = 3, mirror = false, mounted = false, elapsed
   return { ...record, ...grid };
 }
 
-test('hero detail uses readable letters and a stable material weave at closer zoom', () => {
+test('hero detail enlarges the actual glyphs at normal camera scales', () => {
   const normalZoom = sprite({ zoom: 1.38, detail: 1 });
-  assert.ok(normalZoom.lit.length > 100, 'normal zoom lost the armor and cloth silhouette');
-  assert.ok(normalZoom.lit.every(a => a[2] >= 3.2 && a[2] <= 3.6), 'normal zoom symbols became tiny marks or oversized tiles');
+  assert.ok(normalZoom.lit.length > 15, 'normal zoom lost the armor and cloth silhouette');
+  assert.ok(normalZoom.lit.every(a => a[2] >= 7.7 && a[2] <= 8.6), 'normal zoom still renders point-sized symbols');
   const near = sprite({ zoom: 3, detail: 1 });
-  assert.ok(near.lit.every(a => a[2] >= 3.3 && a[2] <= 3.7), 'closer zoom symbols lost their readable size');
+  assert.ok(near.lit.every(a => a[2] >= 7.7 && a[2] <= 8.6), 'gameplay camera still renders point-sized symbols');
   assert.ok(near.lit.length > normalZoom.lit.length * 2.4, 'closer zoom did not add actual surface samples');
   const torso = sample => sample.lit.filter(a => a[11] > 20 && a[11] < 35 && Math.abs(a[9]) < 6);
   assert.ok(torso(near).length > torso(normalZoom).length * 2.4, 'closer armor only enlarged the same sample grid');
   const enlarged = sprite({ zoom: 6, detail: 1 });
-  assert.deepEqual([enlarged.cols, enlarged.rows], [near.cols, near.rows], 'closeups keep adding tiny cells instead of enlarging material letters');
-  assert.ok(enlarged.lit.every(a => a[2] >= 6.5), 'closeup chain links are still subpixel stipple');
+  assert.ok(enlarged.cols > near.cols && enlarged.rows > near.rows, 'closer camera lost actual surface samples');
+  assert.ok(enlarged.lit.every(a => a[2] >= 7.7 && a[2] <= 8.6), 'closer camera shrank letters while adding samples');
   for (const zoom of [1.38, 3, 8]) {
     const fine = sprite({ zoom, detail: 1 });
     for (const a of fine.lit) {
@@ -50,11 +54,13 @@ test('hero detail uses readable letters and a stable material weave at closer zo
       // horizontal sample, and vertical sample spacing is within one glyph.
       assert.ok(a[2] * .56 >= fine.stepX * zoom, 'detached horizontal armor glyphs');
       assert.ok(a[2] >= fine.stepY * zoom, 'detached vertical armor rows');
-      assert.ok(a[2] >= 1.5 && CHARSET.includes(a[3]), 'glyph is unreadable or missing from the atlas');
+      assert.ok(a[2] >= 7.7 && a[2] < 10.6 && CHARSET.includes(a[3]), 'glyph is unreadable, oversized or missing from the atlas');
       assert.ok(a.slice(9).every(Number.isFinite));
     }
     assert.ok(fine.lit.length < 2200 && fine.cols * fine.rows < 20000, 'unbounded hero raster budget');
-    assert.ok(fine.masks.length > 15, 'the body lost its opaque silhouette');
+    assert.ok(fine.masks.length > 0, 'the body lost its opaque silhouette');
+    assert.ok(fine.lit.every(a => fine.masks.some(m => Math.abs(a[0] - m[0]) <= m[2] * .5
+      && Math.abs(a[1] - m[1]) <= m[3] * .5)), 'some body samples have no opaque silhouette mask');
     assert.ok(largestSurfaceComponent(fine) >= fine.lit.length * .90, 'larger glyph spacing fragmented the body or its joints');
   }
 });
@@ -62,7 +68,7 @@ test('hero detail uses readable letters and a stable material weave at closer zo
 test('fine raster budget follows screen LOD and detail never changes default sprites', () => {
   const far = sprite({ zoom: .45 }), farFine = sprite({ zoom: .45, detail: 1 });
   assert.ok(farFine.cols < far.cols && farFine.rows < far.rows, 'distant model wastes subpixel samples');
-  assert.ok(farFine.lit.length >= 25 && farFine.lit.every(a => a[2] >= 1.5), 'distant armor lost its readable silhouette');
+  assert.ok(farFine.lit.length >= 5 && farFine.lit.every(a => a[2] >= 3.8), 'distant silhouette became subpixel stipple');
   const max = sprite({ detail: 1 }), over = sprite({ detail: 100 });
   assert.deepEqual([over.cols, over.rows, over.lit.length], [max.cols, max.rows, max.lit.length]);
   const normal = sprite(), invalid = sprite({ detail: NaN });
@@ -70,6 +76,64 @@ test('fine raster budget follows screen LOD and detail never changes default spr
   assert.deepEqual([normal.cols, normal.rows], [Math.round(92 * 1.8), Math.round(82 * 1.18)]);
   const rider = sprite({ mounted: true, detail: 1 });
   assert.ok(rider.cols * rider.rows < 25000 && rider.lit.length < 3500, 'mounted detail is not bounded');
+});
+
+test('larger gameplay glyphs still sample the helmet, grounded feet and exposed blade', () => {
+  for (const mounted of [false, true]) {
+    const sample = sprite({ detail: 1, zoom: 3, mounted });
+    const cells = sample.baked.cells;
+    assert.ok(cells.some(c => c.wz > (mounted ? 49 : 35)), 'helmet vanished between enlarged sample rows');
+    assert.ok(cells.filter(c => c.wz < 5).length >= 2, 'sabatons or hooves vanished between enlarged sample rows');
+    const exposedBlade = cells.filter(c => c.surfaceMaterial === CHARACTER_SURFACE_MATERIALS.plate
+      && c.wx > 11 && c.wy > 10 && c.wz > 15);
+    assert.ok(exposedBlade.length >= 2, 'the exposed blade is no longer sampled at gameplay zoom');
+    assert.ok(largestSurfaceComponent(sample) >= cells.length * .90, 'the main figure fragmented at gameplay zoom');
+  }
+});
+
+test('coarse detail preserves real visible blade hits through all foot and mounted rotations', () => {
+  const isBlade = cell => cell.surfaceMaterial === CHARACTER_SURFACE_MATERIALS.plate
+    && [.12, .25].some(emissive => Math.abs(cell.emissive - emissive) < 1e-6);
+  for (const mounted of [false, true]) for (let rotation = 0; rotation < 24; rotation++) {
+    const pose = { headingYaw: rotation * Math.PI / 12 };
+    const sample = sprite({ detail: 1, zoom: 1.38, mounted, pose });
+    const options = { ...foot, isMounted: mounted, showMountBody: mounted, ...pose };
+    const reference = new Ascii3DBuffer(sample.cols * 8, sample.rows * 8, sample.span, sample.span);
+    const centreSamples = new Ascii3DBuffer(sample.cols, sample.rows, sample.span, sample.span);
+    buildHeroKnight3D(reference, options);
+    buildHeroKnight3D(centreSamples, options);
+    const visibleBlade = reference.bakeStaticCells().cells.filter(isBlade);
+    const keptBlade = sample.baked.cells.filter(isBlade);
+    const exposed = visibleBlade.some(cell => {
+      const col = Math.floor((cell.lxLocal - sample.originX) / sample.stepX);
+      const row = Math.floor((cell.ly - sample.originY) / sample.stepY);
+      return centreSamples.depth[row * sample.cols + col] >= 1e8;
+    });
+    if (exposed) assert.ok(keptBlade.length > 0, `exposed blade vanished: mounted=${mounted}, yaw=${rotation}`);
+    // Preserved points must be actual unoccluded fine-ray hits, not a line
+    // drawn over the figure or a thickened replacement for the sword mesh.
+    for (const cell of keptBlade.filter(cell => Math.abs(cell.wx - cell.lxLocal) > 1e-5)) {
+      assert.ok(visibleBlade.some(hit => Math.hypot(hit.wx - cell.wx, hit.wy - cell.wy, hit.wz - cell.wz) < 1e-3),
+        `blade pierced the body or horse: mounted=${mounted}, yaw=${rotation}`);
+      assert.equal(cell.footprint, surfaceCellFootprint(sample.stepX, sample.stepY, cell.nx, cell.ny, cell.nz));
+    }
+    assert.ok(sample.lit.every(a => a[2] >= 7.7 && a[2] <= 8.6 && a[14] === 1 && a.slice(9).every(Number.isFinite)),
+      'blade coverage changed large actor ink or world-space shadow metadata');
+    assert.ok(sample.lit.every(a => sample.masks.some(m => Math.abs(a[0] - m[0]) <= m[2] * .5
+      && Math.abs(a[1] - m[1]) <= m[3] * .5)), 'preserved blade glyph has no opaque silhouette mask');
+  }
+});
+
+test('a complete foreground surface still hides every large blade glyph in either draw order', () => {
+  const occluder = buffer => buffer.addBox(0, 0, 80, 200, 200, 1, matRgb(.2, .25, .3));
+  for (const mounted of [false, true]) for (const swordFx of ['steel', 'ember', 'frost', 'crimson']) {
+    for (const stage of ['beforeBuild', 'afterBuild']) {
+      const sample = sprite({ detail: 1, zoom: 1.38, mounted, pose: { swordFx }, [stage]: occluder });
+      assert.ok(sample.baked.cells.length > 0);
+      assert.ok(sample.baked.cells.every(cell => cell.surfaceStyle === 0 && cell.wz >= 79),
+        `blade escaped foreground depth: mounted=${mounted}, effect=${swordFx}, stage=${stage}`);
+    }
+  }
 });
 
 test('rider detail is isolated from shared horse and equipment materials', () => {
@@ -156,11 +220,11 @@ test('visible armor, mail, leather and cloth retain substantial material alphabe
   for (const family of ['plate', 'mail', 'leather', 'cloth']) {
     const id = CHARACTER_SURFACE_MATERIALS[family];
     const cells = fine.baked.cells.filter(c => c.surfaceMaterial === id);
-    const minSamples = family === 'leather' ? 4 : 10;
+    const minSamples = zoom < 2 ? 1 : family === 'leather' ? 4 : 10;
     assert.ok(cells.length >= minSamples, `${family} geometry disappeared at normal zoom`);
     // A small belt needs a few clear crosses, not a quota of random glyphs.
     // Face and hair families remain available but need not pierce a closed helm.
-    const minSymbols = 2;
+    const minSymbols = cells.length < 4 ? 1 : 2;
     const liveChars = fine.lit.filter((_, i) => fine.baked.cells[i].surfaceMaterial === id).map(a => a[3]);
     const bakedChars = cells.map(c => c.ch);
     assert.ok(new Set(bakedChars).size >= minSymbols, `${family} collapsed to a repeating mark`);
@@ -169,10 +233,10 @@ test('visible armor, mail, leather and cloth retain substantial material alphabe
     for (const chars of [liveChars, bakedChars]) {
       const frequency = new Map();
       for (const ch of chars) frequency.set(ch, (frequency.get(ch) || 0) + 1);
-      assert.ok(Math.max(...frequency.values()) / chars.length < .8, `${family} collapsed to one mark`);
+      if (cells.length >= 4) assert.ok(Math.max(...frequency.values()) / chars.length < .8, `${family} collapsed to one mark`);
     }
   }
-  assert.ok(counts.size >= 14, 'the whole rider uses a tiny shared alphabet');
+  assert.ok(counts.size >= (zoom < 2 ? 8 : 14), 'the whole rider uses a tiny shared alphabet');
   assert.ok(Math.max(...counts.values()) / fine.lit.length < .4, 'one glyph dominates the body');
   assert.ok(fine.lit.every(a => !' .,:;·∙∷⠶⠁⠂⠄'.includes(a[3])), 'tiny punctuation replaced the material strokes');
   assert.ok(fine.lit.filter(a => '▰▓█'.includes(a[3])).length / fine.lit.length < .06, 'dense blocks conceal the body');

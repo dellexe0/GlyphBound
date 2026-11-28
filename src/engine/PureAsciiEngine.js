@@ -1,6 +1,6 @@
 import { QUALITY } from './Performance.js';
 import { DirectionalLight, sunShadowGLSL, heightPackingGLSL } from './DirectionalLight.js';
-import { TerrainField, terrainVertexShader } from './TerrainField.js';
+import { TerrainField, terrainVertexShader, terrainGlyphMesh, GRASS_SEGMENTS, grassBendWeight, sampleGrassBend } from './TerrainField.js';
 import { resolveAtmosphere, atmosphereQuality, compositeFragmentShader } from './ShaderEffects.js';
 import { CHARSET, DENSITY_RAMP, GLYPH_FONT, ACTOR_CHARSET, ACTOR_GLYPH_OFFSET, ATLAS_GLYPHS, createAtlasLayout } from './GlyphPalette.js';
 export { CHARSET, DENSITY_RAMP } from './GlyphPalette.js';
@@ -271,7 +271,6 @@ export class PureAsciiEngine {
     gl.bindVertexArray(this.glyphVao);
 
     const qVbo = gl.createBuffer();
-    this.terrainQuad = qVbo;
     gl.bindBuffer(gl.ARRAY_BUFFER, qVbo);
     gl.bufferData(
       gl.ARRAY_BUFFER,
@@ -294,6 +293,10 @@ export class PureAsciiEngine {
     gl.vertexAttribPointer(3, 4, gl.FLOAT, false, 48, 32);
     gl.vertexAttribDivisor(3, 1);
     gl.bindVertexArray(null);
+
+    this.terrainQuad = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.terrainQuad);
+    gl.bufferData(gl.ARRAY_BUFFER, terrainGlyphMesh, gl.STATIC_DRAW);
 
     this.atlasTex = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, this.atlasTex);
@@ -414,25 +417,30 @@ export class PureAsciiEngine {
     if (!this.gl) {
       const sx = x => (x - cam.x) * cam.zoom + cam.vw / 2;
       const sy = (y, z) => ((y - cam.y) * .62 - z * .92) * cam.zoom + cam.vh / 2;
-      const wind = this.atmosphere, speed = Math.hypot(wind.windX, wind.windY);
-      const windX = speed > .01 ? wind.windX / speed : .96;
-      const windY = speed > .01 ? wind.windY / speed : .28;
+      const bend = {};
       for (const tile of this.terrainField.visible) for (let i = 0; i < tile.data.length; i += 12) {
         const d = tile.data;
-        if (d[i + 3] === 1 && d[i + 6] > (this.quality === 'low' ? .55 : .85)) continue;
-        const plant = d[i + 3] === 1;
-        const wave = plant ? Math.sin(d[i] * .035 + d[i + 1] * .021 + elapsed * (1.35 + Math.min(1.2, speed * .025))) : 0;
-        const gust = .55 + .45 * Math.sin(d[i] * .009 - d[i + 1] * .014 + elapsed * .72);
-        const bend = wave * (.32 + Math.min(1.8, speed * .035) * gust) * (.45 + d[i + 7] * .16);
-        let x = d[i] + windX * bend, y = d[i + 1] + windY * bend, z = d[i + 2] - Math.abs(bend) * .13;
+        const plant = d[i + 3] === 1 || d[i + 3] === 3;
+        if (plant && d[i + 6] > (this.quality === 'low' ? .55 : .85)) continue;
+        const size = d[i + 4];
         if (plant) {
-          const contact = Math.max(0, 1 - Math.hypot(x - hero.x, y - hero.y) / Math.max(1, hero.radius));
-          x += Math.sign(x - hero.x) * contact * 5; z -= contact * d[i + 7] * .85;
+          sampleGrassBend(d[i], d[i + 1], d[i + 3] === 3 ? d[i + 7] : size / .92,
+            d[i + 6], elapsed, this.atmosphere, hero, bend);
+          if (d[i + 3] === 1) {
+            this.drawGrassGlyph(sx(d[i]), sy(d[i + 1], d[i + 2] - d[i + 7]), size * cam.zoom,
+              CHARSET[d[i + 5]], d[i + 8], d[i + 9], d[i + 10], d[i + 11],
+              bend.tipX * cam.zoom, (bend.tipY * .62 + bend.tipDrop * .92) * cam.zoom);
+          } else {
+            // A flower head follows its stem tip; unlike a blade its whole
+            // little blossom should move, while keeping its original height.
+            this.drawGlyph(sx(d[i] + bend.tipX), sy(d[i + 1] + bend.tipY, d[i + 2] - bend.tipDrop), size * cam.zoom,
+              CHARSET[d[i + 5]], d[i + 8], d[i + 9], d[i + 10], d[i + 11]);
+          }
+          continue;
         }
-        const light = plant ? .91 + .09 * wave : 1;
         const wet = d[i + 3] === 0 ? (hero.rain || 0) * .7 : 0;
-        this.drawGlyph(sx(x), sy(y, z), d[i + 4] * cam.zoom, CHARSET[d[i + 5]],
-          d[i + 8] * light * (1 - wet * .33), d[i + 9] * light * (1 - wet * .26), d[i + 10] * light * (1 - wet * .20), d[i + 11]);
+        this.drawGlyph(sx(d[i]), sy(d[i + 1], d[i + 2]), size * cam.zoom, CHARSET[d[i + 5]],
+          d[i + 8] * (1 - wet * .33), d[i + 9] * (1 - wet * .26), d[i + 10] * (1 - wet * .20), d[i + 11]);
       }
     }
   }
@@ -473,7 +481,7 @@ export class PureAsciiEngine {
         }
       }
       gl.bindVertexArray(tile.vao);
-      gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, tile.data.length / 12);
+      gl.drawArraysInstanced(gl.TRIANGLES, 0, terrainGlyphMesh.length / 2, tile.data.length / 12);
     }
   }
 
@@ -524,6 +532,15 @@ export class PureAsciiEngine {
     const before = this.normalCount;
     this.drawGlyph(x, y, size, ch, r, g, b, a, false, actorGlyph);
     if (this.normalCount > before) this.normalBuf.set([wx, wy, wz, Number.isFinite(emissive) ? Math.max(0, emissive) : 0], before * FLOATS_PER_INSTANCE + 8);
+  }
+
+  // Canvas2D stores a rooted glyph plus its projected tip displacement in the
+  // otherwise unused receiver metadata. Actor/UI glyph batching is unchanged.
+  drawGrassGlyph(rootX, rootY, size, ch, r, g, b, a, tipX = 0, tipY = 0) {
+    if (!Number.isFinite(tipX + tipY)) return;
+    const before = this.normalCount;
+    this.drawGlyph(rootX, rootY - size / 2, size, ch, r, g, b, a, false);
+    if (this.normalCount > before) this.normalBuf.set([tipX, tipY, 0, -2], before * FLOATS_PER_INSTANCE + 8);
   }
 
   drawOccluder(x, y, width, height, alpha = 1) {
@@ -679,6 +696,23 @@ export class PureAsciiEngine {
           ctx.fillStyle = `rgba(${Math.round(buf[off + 4] * 255)},${Math.round(buf[off + 5] * 255)},${Math.round(
             buf[off + 6] * 255
           )},${buf[off + 7].toFixed(2)})`;
+          if (buf[off + 11] === -2) {
+            // Affine bands warp the strokes, rather than rotating or swapping
+            // the entire character. Identical weights drive the GPU mesh.
+            const tipX = buf[off + 8], tipY = buf[off + 9];
+            for (let band = 0; band < GRASS_SEGMENTS; band++) {
+              const t0 = band / GRASS_SEGMENTS, t1 = (band + 1) / GRASS_SEGMENTS;
+              const w0 = grassBendWeight(t0), slope = (grassBendWeight(t1) - w0) * GRASS_SEGMENTS;
+              const intercept = w0 - slope * t0;
+              ctx.save();
+              ctx.translate(buf[off], buf[off + 1] + sz / 2);
+              ctx.transform(1, 0, -tipX * slope / sz, 1 - tipY * slope / sz, tipX * intercept, tipY * intercept);
+              ctx.beginPath(); ctx.rect(-sz / 2, -sz * t1, sz, sz / GRASS_SEGMENTS); ctx.clip();
+              ctx.fillText(ATLAS_GLYPHS[glyphIndex], 0, -sz / 2, sz * .84);
+              ctx.restore();
+            }
+            continue;
+          }
           ctx.fillText(ATLAS_GLYPHS[glyphIndex], buf[off], buf[off + 1], sz * .84);
         }
       };

@@ -1,8 +1,78 @@
-import { Ascii3DBuffer, CHARACTER_SURFACE_MATERIALS, rotZ, clamp, lerp } from '../engine/Ascii3DRasterizer.js';
+import { Ascii3DBuffer, CHARACTER_SURFACE_MATERIALS, TILT_Y, rotZ, clamp, lerp } from '../engine/Ascii3DRasterizer.js';
 import { sampleHorseGait, transformHorseBody } from './HorseGait.js';
 
 const sharedBuf = new Ascii3DBuffer(64, 64, 110, 110, false);
 const animationBuffers = new Map();
+const bladeCoverageTargets = new WeakSet();
+const bladeCoverageBuf = new Ascii3DBuffer(4, 4, 1, 1, false);
+const bladeVisibilityBuf = new Ascii3DBuffer(4, 4, 1, 1, false);
+let bladeCoverageHits = new Int32Array(0);
+let bladeCoverageScores = new Float32Array(0);
+let bladeCoverageDepths = new Float32Array(0);
+
+// A thin blade can cross a large glyph cell without intersecting its centre
+// ray. Test subcells internally, then retain one real surface hit in the same
+// large-letter grid, with the same depth test and opaque mask as the whole body.
+function preserveBladeCoverage(buf, capsules, modelOptions) {
+  const factor = 8;
+  const radius = Math.max(...capsules.flatMap(args => [args[6], args[7]])) + .5;
+  const xs = capsules.flatMap(args => [args[0], args[3]]);
+  const ys = capsules.flatMap(args => [args[1], args[4]]);
+  const zs = capsules.flatMap(args => [args[2], args[5]]);
+  const [col0, col1, row0, row1] = buf._projRect(Math.min(...xs) - radius, Math.max(...xs) + radius,
+    Math.min(...ys) - radius, Math.max(...ys) + radius, Math.min(...zs) - radius, Math.max(...zs) + radius, 0);
+  if (col1 < col0 || row1 < row0) return;
+  const patchCols = col1 - col0 + 1, patchRows = row1 - row0 + 1;
+  for (const patch of [bladeCoverageBuf, bladeVisibilityBuf]) {
+    patch.resize(patchCols * factor, patchRows * factor, patchCols * buf.stepX, patchRows * buf.stepY, buf.mirrorZ);
+    patch.originX = buf.originX + col0 * buf.stepX;
+    patch.originY = buf.originY + row0 * buf.stepY;
+  }
+  for (const args of capsules) bladeCoverageBuf.addCapsule(...args);
+  // The same fine ray must also clear the real body and horse. This bounded
+  // patch uses the unchanged rig; it is not an opted-in coarse target, so the
+  // recursive build cannot request another coverage pass.
+  buildHeroKnight3D(bladeVisibilityBuf, modelOptions);
+  if (bladeCoverageHits.length < buf.len) {
+    bladeCoverageHits = new Int32Array(buf.len);
+    bladeCoverageScores = new Float32Array(buf.len);
+    bladeCoverageDepths = new Float32Array(buf.len);
+  }
+  bladeCoverageHits.fill(-1, 0, buf.len);
+  bladeCoverageScores.fill(Infinity, 0, buf.len);
+  const fine = bladeCoverageBuf;
+  for (let row = 0; row < fine.rows; row++) for (let col = 0; col < fine.cols; col++) {
+    const hit = row * fine.cols + col;
+    if (fine.depth[hit] >= 1e8 || fine.depth[hit] !== bladeVisibilityBuf.depth[hit]) continue;
+    const parentRow = row0 + Math.floor(row / factor);
+    const cell = parentRow * buf.cols + col0 + Math.floor(col / factor);
+    const sampleY = fine.originY + (row + .5) * fine.stepY;
+    const cellY = buf.originY + (parentRow + .5) * buf.stepY;
+    // Ray origins differ within a cell. Express the hit depth relative to the
+    // parent ray before comparing it with body/horse geometry already there.
+    const rayDY = (fine.wy[hit] - sampleY / TILT_Y) / fine.depth[hit];
+    const depth = fine.depth[hit] + rayDY * (sampleY - cellY) / TILT_Y;
+    if (!Number.isFinite(depth) || depth >= buf.depth[cell]) continue;
+    const dx = (col % factor + .5) / factor - .5;
+    const dy = (row % factor + .5) / factor - .5;
+    const score = dx * dx + dy * dy;
+    if (score < bladeCoverageScores[cell]) {
+      bladeCoverageScores[cell] = score;
+      bladeCoverageHits[cell] = hit;
+      bladeCoverageDepths[cell] = depth;
+    }
+  }
+  for (let cell = 0; cell < buf.len; cell++) {
+    const hit = bladeCoverageHits[cell];
+    if (hit < 0) continue;
+    buf._writePixel(cell, bladeCoverageDepths[cell], fine.wx[hit], fine.wy[hit], fine.wz[hit],
+      fine.nx[hit], fine.ny[hit], fine.nz[hit], {
+        r: fine.ar[hit], g: fine.ag[hit], b: fine.ab[hit], typeId: fine.mat[hit],
+        emissive: fine.em[hit], sizeBias: fine.sz[hit], surfaceStyle: fine.surfaceStyle[hit],
+        surfaceMaterial: fine.surfaceMaterial[hit]
+      }, fine.noise[hit]);
+  }
+}
 
 export function hexToRgb(hex) {
   const h = typeof hex === 'string' ? hex.replace(/^#/, '') : '';
@@ -125,10 +195,10 @@ export function emitPureAscii3DSprite({
       // samples: rings need room inside their letters, not just more samples.
       const maxCols = Math.round(cols * (1 + detail * .4));
       const maxRows = Math.round(rows * (1 + detail * .7));
-      const targetHeight = lerp(3.35, Math.min(8, Math.max(3.35, screenScale * 1.15)), detail);
-      cols = Math.min(maxCols, Math.max(24, Math.floor(pixelSpan * 1.92 / targetHeight)));
+      const targetHeight = lerp(8, Math.min(10, Math.max(8, screenScale * 1.35)), detail);
+      cols = Math.min(maxCols, Math.max(16, Math.floor(pixelSpan * 1.92 / targetHeight)));
       const glyphHeight = pixelSpan / cols * 1.92;
-      rows = Math.min(maxRows, Math.max(24, Math.floor(pixelSpan / (glyphHeight * .80))));
+      rows = Math.min(maxRows, Math.max(10, Math.floor(pixelSpan / (glyphHeight * .80))));
     }
   }
   cellScreenSize = worldSpan / cols * 1.92 * screenScale;
@@ -149,7 +219,9 @@ export function emitPureAscii3DSprite({
   }
   if (needsBuild) {
     buffer.resize(cols, rows, worldSpan, worldSpan, isReflection);
-    buildModel(buffer);
+    if (detail > 0 && !isReflection && Math.max(buffer.stepX, buffer.stepY) > 2) bladeCoverageTargets.add(buffer);
+    try { buildModel(buffer); }
+    finally { bladeCoverageTargets.delete(buffer); }
   }
   buffer.flushToAscii({
     renderer,
@@ -198,6 +270,7 @@ export function buildHeroKnight3D(
     previewFocusSlot = null
   }
 ) {
+  const bladeCapsules = bladeCoverageTargets.has(buf) ? [] : null;
   const yaw = yawTurn ?? headingYaw ?? ({ left: Math.PI, up: -Math.PI * .5, down: Math.PI * .5 }[facing] ?? 0);
   const smooth = t => { t = clamp(t, 0, 1); return t * t * (3 - 2 * t); };
   const activity = moveBlend === null ? (isMoving ? 1 : 0) : clamp(moveBlend, 0, 1);
@@ -380,7 +453,11 @@ export function buildHeroKnight3D(
     const riderBuf = {
       addEllipsoid(x, y, z, rx, ry, rz, material, ...rest) { buf.addEllipsoid(x, y, z, rx, ry, rz, riderMaterial(material), ...rest); },
       addBox(x, y, z, hx, hy, hz, material, ...rest) { buf.addBox(x, y, z, hx, hy, hz, riderMaterial(material), ...rest); },
-      addCapsule(ax, ay, az, bx, by, bz, ra, rb, material, ...rest) { buf.addCapsule(ax, ay, az, bx, by, bz, ra, rb, riderMaterial(material), ...rest); },
+      addCapsule(ax, ay, az, bx, by, bz, ra, rb, material, ...rest) {
+        const args = [ax, ay, az, bx, by, bz, ra, rb, riderMaterial(material), ...rest];
+        buf.addCapsule(...args);
+        if (bladeCapsules && (material === blade.blade || material === blade.edge)) bladeCapsules.push(args);
+      },
       addTri(ax, ay, az, bx, by, bz, cx, cy, cz, material, ...rest) { buf.addTri(ax, ay, az, bx, by, bz, cx, cy, cz, riderMaterial(material), ...rest); }
     };
     // Raised standing hips keep long legs and relaxed knees; mounted hips stay on the saddle.
@@ -578,6 +655,7 @@ export function buildHeroKnight3D(
     addBoneRot(torsoBuf, hand[0] + .3, hand[1], hand[2] + .4, tip[0], tip[1], tip[2] + .1, .35, .08, blade.edge, torsoYaw);
     }
   }
+  if (bladeCapsules?.length) preserveBladeCoverage(buf, bladeCapsules, arguments[1]);
 }
 
 /**

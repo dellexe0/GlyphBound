@@ -64,6 +64,41 @@ const DETAIL_QUALITY = {
 const qualityName = quality => Object.hasOwn(DETAIL_QUALITY, quality) ? quality : 'high';
 const pick = (alphabet, h) => alphabet[Math.min(alphabet.length - 1, Math.floor(h * alphabet.length))];
 
+// Subdivide the glyph itself: the lower fifth stays rooted while the upper
+// strokes curve in the wind. Keep the CPU sampler and GLSL below in sync.
+export const GRASS_SEGMENTS = 4;
+export function grassBendWeight(t) {
+  const u = clamp((t - .2) / .8, 0, 1);
+  return u * u * (3 - 2 * u);
+}
+export function sampleGrassBend(x, y, height, phase, time, wind, hero, out = {}) {
+  const speed = Math.hypot(wind.windX, wind.windY);
+  const nx = speed > .01 ? wind.windX / speed : 0;
+  const ny = speed > .01 ? wind.windY / speed : 0;
+  const gust = .72 + .18 * Math.sin(x * .011 - y * .008 + time * .64)
+    + .10 * Math.sin(time * 1.17 + phase * Math.PI * 2);
+  const flutter = Math.sin(time * (1.65 + phase * .7) + phase * Math.PI * 2 + x * .071 + y * .047);
+  const bend = Math.min(2.4, speed * .055) * (.45 + height * .12) * (gust + .18 * flutter);
+  const dx = x - hero.x, dy = y - hero.y, distance = Math.hypot(dx, dy);
+  const contact = Math.max(0, 1 - distance / Math.max(1, hero.radius));
+  out.tipX = nx * bend + dx / Math.max(1, distance) * contact * height * .65;
+  out.tipY = ny * bend + dy / Math.max(1, distance) * contact * height * .4;
+  const drop = Math.min(height * .08, bend * bend / Math.max(2, height * 2)) + contact * height * .32;
+  // Prevent the curved strips folding over when a storm and a foot push in
+  // the same direction. This bound is in the same projected units as GLSL.
+  out.tipDrop = Math.min(drop, height * .45 - out.tipY * (.62 / .92));
+  return out;
+}
+
+export const terrainGlyphMesh = (() => {
+  const vertices = [];
+  for (let band = 0; band < GRASS_SEGMENTS; band++) {
+    const top = -.5 + band / GRASS_SEGMENTS, bottom = top + 1 / GRASS_SEGMENTS;
+    vertices.push(-.5, top, .5, top, -.5, bottom, -.5, bottom, .5, top, .5, bottom);
+  }
+  return new Float32Array(vertices);
+})();
+
 export function bakeTerrainTile(map, tx, ty, glyphIndex, lod = 1, quality = 'high') {
   lod = lod >= 4 ? 4 : lod >= 2 ? 2 : 1;
   const detail = DETAIL_QUALITY[qualityName(quality)];
@@ -136,7 +171,7 @@ export function bakeTerrainTile(map, tx, ty, glyphIndex, lod = 1, quality = 'hig
     // same validated root, so wind and contact bending remain a coherent tuft.
     if (lod < 4 && h4 > 1 - surface.scatter * (1 + clump * 1.8) * detail.density) {
       const flowerHeight = height + .7;
-      add(px, py, plantZ + flowerHeight, 1, 3.5 + h3 * 1.7, pick(surface.accents, h3), h,
+      add(px, py, plantZ + flowerHeight, 3, 3.5 + h3 * 1.7, pick(surface.accents, h3), h,
         surface.accent[0] * shade, surface.accent[1] * shade, surface.accent[2] * shade, .9, flowerHeight);
     } else if (lod === 1 && h3 < flora.tufts * detail.tufts * (.3 + clump * .75)) {
       const bladeHeight = height * (.54 + h4 * .26);
@@ -210,19 +245,34 @@ void main() {
   float kind = aWorld.w, h = aGlyph.z;
   vec4 color = aColor;
   float size = aGlyph.x, glyph = aGlyph.y;
-  if (kind == 1.0) {
+  vec2 corner = aCorner;
+  if (kind == 1.0 || kind == 3.0) {
     float windSpeed = length(uWind);
-    vec2 windDirection = windSpeed > .01 ? uWind / windSpeed : vec2(.96, .28);
-    float gust = .55 + .45 * sin(world.x * .009 - world.y * .014 + uTime * .72);
-    float wave = sin(dot(world.xy, vec2(.035, .021)) + uTime * (1.35 + min(1.2, windSpeed * .025)));
-    float bend = wave * (.32 + min(1.8, windSpeed * .035) * gust) * (.45 + aGlyph.w * .16);
-    world.xy += windDirection * bend;
-    world.z -= abs(bend) * .13;
-    vec2 delta = world.xy - uHero.xy;
-    float contact = max(0., 1. - length(delta) / max(1., uHero.z));
-    world.x += sign(delta.x) * contact * 5.;
-    world.z -= contact * aGlyph.w * .85;
-    color.rgb *= .91 + .09 * wave;
+    vec2 windDirection = windSpeed > .01 ? uWind / windSpeed : vec2(0.);
+    float height = kind == 3.0 ? aGlyph.w : size / .92;
+    float gust = .72 + .18 * sin(world.x * .011 - world.y * .008 + uTime * .64)
+      + .10 * sin(uTime * 1.17 + h * 6.28318530718);
+    float flutter = sin(uTime * (1.65 + h * .7) + h * 6.28318530718 + world.x * .071 + world.y * .047);
+    float bend = min(2.4, windSpeed * .055) * (.45 + height * .12) * (gust + .18 * flutter);
+    // Contact is measured at the original root, never at a wind-shifted tip.
+    vec2 delta = aWorld.xy - uHero.xy;
+    float distance = length(delta);
+    float contact = max(0., 1. - distance / max(1., uHero.z));
+    vec2 tip = windDirection * bend + delta / max(1., distance) * contact * height * vec2(.65, .4);
+    float drop = min(height * .08, bend * bend / max(2., height * 2.)) + contact * height * .32;
+    drop = min(drop, height * .45 - tip.y * (.62 / .92));
+    float weight = 1.;
+    if (kind == 1.0) {
+      float t = .5 - aCorner.y;
+      weight = smoothstep(.2, 1., t);
+      // aWorld.z retains the baked stem height; the quad's bottom is the
+      // actual terrain root, not a billboard floating above it.
+      world.z = aWorld.z - aGlyph.w + t * height;
+      world.x += aCorner.x * size;
+      corner = vec2(0.);
+    }
+    world.xy += tip * weight;
+    world.z -= drop * weight;
     if (h > uDensity) color.a = 0.;
   } else if (kind == 2.0) {
     float ripples = sin(world.y * .21 + world.x * .075 - uTime * 2.4);
@@ -265,11 +315,11 @@ void main() {
     color.rgb += vec3(.11, .15, .18) * glint * wet * step(.87, h);
   }
   float impact = step(.975, fract(h * 71. + floor(uTime * 9.) * .618)) * uRain;
-  if (kind != 1.0 && impact > .5) { glyph = uSplashGlyph; color.rgb = vec3(.42,.54,.58); size *= .65; }
+  if (kind != 1.0 && kind != 3.0 && impact > .5) { glyph = uSplashGlyph; color.rgb = vec3(.42,.54,.58); size *= .65; }
   float warm = pow(max(0., 1.-length(world.xy-uHero.xy)/100.),2.);
   color.rgb += vec3(.055,.033,.008)*warm;
   vec2 screen = vec2((world.x-uCamera.x), (world.y-uCamera.y)*.62-world.z*.92)*uCamera.z+uViewport*.5;
-  screen += aCorner * size * uCamera.z;
+  screen += corner * size * uCamera.z;
   vec2 ndc = screen/uViewport*2.-1.; ndc.y = -ndc.y;
   gl_Position=vec4(ndc,0.,1.);
   vec2 uv=aCorner+.5; uv.y=1.-uv.y;

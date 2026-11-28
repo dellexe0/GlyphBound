@@ -13,7 +13,7 @@ const inspectPlants = data => {
   const glyphs = new Set();
   let count = 0, tall = 0, maxHeight = 0, flowers = 0;
   for (let i = 0; i < data.length; i += 12) {
-    if (data[i + 3] !== 1) continue;
+    if (data[i + 3] !== 1 && data[i + 3] !== 3) continue;
     count++; maxHeight = Math.max(maxHeight, data[i + 7]);
     if (data[i + 7] > 5.3) tall++;
     const ch = CHARSET[data[i + 5]];
@@ -133,7 +133,7 @@ test('quality controls baked layers and cache identity while far views discard d
 test('wind bends rooted vegetation and rainfall never turns grass tips into splash rings', () => {
   assert.match(terrainVertexShader, /uniform vec2 uWind;/);
   assert.match(terrainVertexShader, /windDirection \* bend/);
-  assert.match(terrainVertexShader, /kind != 1\.0 && impact > \.5/);
+  assert.match(terrainVertexShader, /kind != 1\.0 && kind != 3\.0 && impact > \.5/);
   assert.match(terrainVertexShader, /vWorld=world;/, 'surface metadata follows weather displacement');
 });
 test('waterfall remains north of its pool and the first campfire stays dry across seeds', async () => {

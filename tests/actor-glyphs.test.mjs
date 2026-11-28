@@ -79,5 +79,5 @@ test('only explicit actor surfaces request heavier ink and close focus keeps a b
     cols: 68, rows: 68, worldSpan: 28,
     buildModel(b) { b.originY = -10; buildHeroKnight3D(b, { isMounted: false, showMountBody: false }); } });
   assert.ok(sizes.length > 100, 'close-focus armor is just a few oversized glyph rows');
-  assert.ok(Math.min(...sizes) >= 7.8 && Math.max(...sizes) < 8.4);
+  assert.ok(Math.min(...sizes) >= 9.7 && Math.max(...sizes) < 10.6);
 });

@@ -1,5 +1,6 @@
 import { SpatialGrid } from '../engine/SpatialGrid.js';
 import { QUALITY } from '../engine/Performance.js';
+import { sampleGrassBend } from '../engine/TerrainField.js';
 import { CREATURE_CATALOG, getEntityModelFrame, getHeroModelFrame } from '../entities/ModelCatalog.js';
 import { VisualMotion } from '../engine/VisualMotion.js';
 import { drawBossEffect } from '../entities/BossTelegraphs.js';
@@ -2838,6 +2839,25 @@ export class WorldEngine {
     const grassOddFade = clamp((cam.zoom - 1.02) / 0.36, 0, 1);
     const grassQuartFade = clamp((cam.zoom - 0.56) / 0.38, 0.28, 1.0);
     const grassSizeBoost = lerp(1.52, 1.0, grassOddFade * 0.72 + grassQuartFade * 0.28);
+    const grassWind = this.weatherSystem.state;
+    const grassBend = { tipX: 0, tipY: 0, tipDrop: 0 };
+    // This adapter retains its multi-actor/wake contact loop below. Disable the
+    // helper's single-hero contact so that the same foot is not counted twice.
+    const noGrassContact = { x: cam.x + WORLD_SIZE, y: cam.y + WORLD_SIZE, radius: 1 };
+    const emitLegacyGrass = (rootX, rootY, rootZ, size, glyph, r, g, b, alpha, tipX, tipY, tipDrop, flower = false) => {
+      const x = toScreenX(rootX), y = toScreenY(rootY, rootZ), screenSize = size * gScale;
+      if (renderer.drawGrassGlyph && !flower) {
+        renderer.drawGrassGlyph(x, y, screenSize, glyph, r, g, b, alpha,
+          tipX * cam.zoom, Math.min(screenSize * .45, (tipY * WORLD_TILT_Y + tipDrop * LIFT_Z) * cam.zoom));
+      } else {
+        // A plain-glyph adapter cannot deform a stem. Keep its root stationary;
+        // capable renderers may move a flower head at the end of its stem.
+        const follow = renderer.drawGrassGlyph && flower;
+        renderer.drawGlyph(x + (follow ? tipX * cam.zoom : 0), y - screenSize * .5
+          + (follow ? (tipY * WORLD_TILT_Y + tipDrop * LIFT_Z) * cam.zoom : 0),
+          screenSize, glyph, r, g, b, alpha, false);
+      }
+    };
 
     const visImpulses = [];
     for (let k = 0; k < this.grassImpulses.length; k++) {
@@ -2953,17 +2973,12 @@ export class WorldEngine {
         const isCrimson = gs === 4;
         const isAshen = gs === 5;
 
-        // Flowing wind gust wave bands + fine tip shiver
-        const windWave = Math.sin(wx * 0.015 - elapsed * 2.6 + wy * 0.012);
-        const gust =
-          windWave * 0.58 +
-          Math.sin(elapsed * 4.4 - wx * 0.022 + wy * 0.032) * 0.42;
-        const rainShiver = this.rainEnabled ? Math.sin(elapsed * 19 + wx * 0.4 + wy * 0.3) * 0.9 : 0;
-        let swayX = gust * (2.2 + h2 * 2.4) + rainShiver;
-        let swayY = windWave * 0.7;
+        // Wind changes the tip geometry, never the rooted position or glyph.
+        sampleGrassBend(wx, wy, 4.8 + h2 * 3.5, h3, elapsed, grassWind, noGrassContact, grassBend);
+        let swayX = grassBend.tipX;
+        let swayY = grassBend.tipY;
         let bendMag = 0;
         let crushed = false;
-        let revealFlower = false;
 
         // Physical Grass Bending under Hero, Horse, Adventurers & Bosses (never erases blades under feet!)
         for (let ci = 0; ci < grassCrushers.length; ci++) {
@@ -2982,7 +2997,6 @@ export class WorldEngine {
             swayY += ny * push * 0.45;
             bendMag += p * 1.15;
             if (p > 0.32) crushed = true;
-            if (p > 0.2 && h3 > 0.84) revealFlower = true;
           }
         }
 
@@ -3005,35 +3019,27 @@ export class WorldEngine {
             swayX += (nx * 0.8 + imp.vx * 0.4) * push;
             swayY += (ny * 0.6 + imp.vy * 0.3) * push;
             bendMag += Math.abs(push) * 0.08;
-            if (falloff > 0.45 && decay > 0.5 && h3 > 0.82) revealFlower = true;
           }
         }
 
         const isTallBlade = h2 > 0.22;
         const naturalFlower = isTallBlade && h3 > 0.962 && !isAshen;
         let ch;
-        if (revealFlower || naturalFlower) {
+        if (naturalFlower) {
           ch = h2 > 0.72 ? '✦' : h2 > 0.45 ? '*' : 'o';
-        } else if (crushed) {
-          ch = swayX > 0.5 ? '/' : swayX < -0.5 ? '\\' : '~';
         } else if (isContourBand && h2 < 0.42) {
           ch = slope > 0 ? '-' : '~';
         } else if (!isTallBlade) {
           ch = h3 > 0.55 ? ',' : '.';
-        } else if (swayX > 1.75) {
-          ch = '/';
-        } else if (swayX < -1.75) {
-          ch = '\\';
         } else {
-          ch = GRASS_BLADES[Math.floor((h3 * 0.85 + Math.abs(gust) * 0.15) * GRASS_BLADES.length) % GRASS_BLADES.length];
+          ch = GRASS_BLADES[Math.floor(h3 * GRASS_BLADES.length) % GRASS_BLADES.length];
         }
 
         let cr, cg, cb;
         const flashBoost = this.lightningFlash * 0.38;
-        const crestWave = isTallBlade && h2 > 0.58 && windWave > 0.15 ? (windWave - 0.15) * 0.36 : 0;
         const wakeSheen = clamp(bendMag * 0.28, 0, 0.32);
 
-        if (revealFlower || naturalFlower) {
+        if (naturalFlower) {
           cr = isCrimson ? 0.96 : 0.92;
           cg = isCrimson ? 0.52 : 0.97;
           cb = isCrimson ? 0.24 : 0.95;
@@ -3046,9 +3052,9 @@ export class WorldEngine {
           cg = 0.26 + h2 * 0.18 + wakeSheen * 0.12;
           cb = 0.09 + h3 * 0.06;
         } else {
-          cr = (isTallBlade ? 0.07 : 0.04) + h2 * 0.13 + crestWave * 0.55 + wakeSheen * 0.35 + flashBoost;
-          cg = (isTallBlade ? 0.35 : 0.22) + h2 * 0.4 + crestWave * 0.52 + wakeSheen * 0.42 + flashBoost;
-          cb = (isTallBlade ? 0.16 : 0.09) + h3 * 0.18 + crestWave * 0.42 + wakeSheen * 0.28 + flashBoost;
+          cr = (isTallBlade ? 0.07 : 0.04) + h2 * 0.13 + wakeSheen * 0.35 + flashBoost;
+          cg = (isTallBlade ? 0.35 : 0.22) + h2 * 0.4 + wakeSheen * 0.42 + flashBoost;
+          cb = (isTallBlade ? 0.16 : 0.09) + h3 * 0.18 + wakeSheen * 0.28 + flashBoost;
         }
 
         if (warm > 0.12) {
@@ -3063,37 +3069,36 @@ export class WorldEngine {
         cb *= mult;
         const alpha = clamp((isTallBlade ? 0.58 : 0.4) + h2 * 0.38 * shadow + warm * 0.25 + wakeSheen * 0.2, 0.26, 0.96) * lodFade;
         const sizeHier = ch === '.' || ch === ',' || ch === "'" || ch === '`' ? 0.74 : ch === '✦' || ch === '*' ? 0.96 : 1.04;
-        const sizeWorld = ((revealFlower ? 3.8 : isTallBlade ? 4.8 : 3.4) + h3 * 1.8) * sizeHier * (isOdd ? 1.0 : grassSizeBoost);
-        const sxGrass = toScreenX(wx + swayX);
-        const syGrass = toScreenY(wy + swayY, wz - (crushed ? 1.8 : 0));
-
-        renderer.drawGlyph(sxGrass, syGrass, sizeWorld * gScale, ch, clamp(cr, 0, 1), clamp(cg, 0, 1), clamp(cb, 0, 1), alpha, false);
+        const sizeWorld = ((naturalFlower ? 3.8 : isTallBlade ? 4.8 : 3.4) + h3 * 1.8) * sizeHier * (isOdd ? 1.0 : grassSizeBoost);
+        const tipDrop = grassBend.tipDrop + (crushed ? 1.8 : 0);
+        emitLegacyGrass(wx, wy, wz, sizeWorld, ch, clamp(cr, 0, 1), clamp(cg, 0, 1), clamp(cb, 0, 1), alpha,
+          swayX, swayY, tipDrop, naturalFlower);
 
         // Multi-Blade Lush Tuft Cluster inside rich meadow clumps (bends sideways under feet instead of vanishing!)
         if (clumpVal > 0.28 && cam.zoom >= 1.1 && h2 > 0.36) {
-          const ch2 = crushed ? (swayX >= 0 ? '/' : '\\') : swayX > 1.2 ? '/' : swayX < -1.2 ? '\\' : h3 > 0.55 ? "'" : '|';
-          renderer.drawGlyph(
-            toScreenX(wx + swayX * 1.22 + (h1 - 0.4) * 4.4),
-            toScreenY(wy + swayY - 2.4, wz + 2.2),
-            sizeWorld * 0.94 * gScale,
+          const ch2 = h3 > 0.55 ? "'" : '|';
+          emitLegacyGrass(
+            wx + (h1 - 0.4) * 4.4,
+            wy - 2.4, wz,
+            sizeWorld * 0.94,
             ch2,
             clamp(cr * 1.18, 0, 1),
             clamp(cg * 1.18, 0, 1),
             clamp(cb * 1.14, 0, 1),
             alpha * 0.9,
-            false
+            swayX * 1.22, swayY, tipDrop
           );
           if (clumpVal > 0.72 && h2 > 0.72) {
-            renderer.drawGlyph(
-              toScreenX(wx + swayX * 1.3 - (h2 - 0.5) * 4.2),
-              toScreenY(wy + swayY - 4.0, wz + 3.6),
-              sizeWorld * 0.86 * gScale,
+            emitLegacyGrass(
+              wx - (h2 - 0.5) * 4.2,
+              wy - 4.0, wz,
+              sizeWorld * 0.86,
               naturalFlower ? '*' : h3 > 0.5 ? ',' : ';',
               clamp(cr * 1.26, 0, 1),
               clamp(cg * 1.26, 0, 1),
               clamp(cb * 1.2, 0, 1),
               alpha * 0.84,
-              false
+              swayX * 1.3, swayY, tipDrop, naturalFlower
             );
           }
         }
