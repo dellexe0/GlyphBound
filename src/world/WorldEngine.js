@@ -2291,12 +2291,13 @@ export class WorldEngine {
     this._horseVisualActor ||= {};
     const horseMotion = this._visualMotion.sample(this._horseVisualActor, elapsed, {
       x: this.horseX, y: this.horseY, moving: horseMoving,
-      yaw: this.horseYaw, mounted: true, referenceSpeed: 180
+      yaw: this.horseYaw, mounted: true, referenceSpeed: 180, gallopBlend: horseGallop
     });
     for (const actor of [...this.enemies, ...this.adventurers, ...(this.remotePlayers || [])]) {
       Object.assign(actor, this._visualMotion.sample(actor, elapsed, {
         yaw: actor.yaw ?? Math.atan2(actor.dirY ?? 0, actor.dirX ?? 1),
-        referenceSpeed: actor.speed || (actor.mounted ? 150 : 75)
+        referenceSpeed: actor.speed || (actor.mounted ? 150 : 75),
+        gallopBlend: actor.mounted ? (this.adventurers.includes(actor) ? .4 : .5) : 0
       }));
     }
     const footFrame = getHeroModelFrame();
@@ -2627,6 +2628,7 @@ export class WorldEngine {
           toScreenY,
           worldX: e.x,
           worldY: e.y + 6,
+          worldZ: this.worldMap.getWalkZ(e.x, e.y),
           worldTiltY: WORLD_TILT_Y,
           cols: g.cols,
           rows: g.rows,
@@ -2651,6 +2653,7 @@ export class WorldEngine {
           toScreenY,
           worldX: e.x,
           worldY: e.y + 8,
+          worldZ: this.worldMap.getWalkZ(e.x, e.y),
           worldTiltY: WORLD_TILT_Y,
           cols: g.cols,
           rows: g.rows,
@@ -2680,6 +2683,7 @@ export class WorldEngine {
         toScreenY,
         worldX: a.x,
         worldY: a.y + 6,
+        worldZ: this.worldMap.getWalkZ(a.x, a.y),
         worldTiltY: WORLD_TILT_Y,
         cols: g.cols,
         rows: g.rows,
@@ -2708,6 +2712,7 @@ export class WorldEngine {
           toScreenY,
           worldX: rp.x,
           worldY: rp.y + 6,
+          worldZ: Number.isFinite(rp.z) ? rp.z : this.worldMap.getWalkZ(rp.x, rp.y),
           worldTiltY: WORLD_TILT_Y,
           cols: g.cols,
           rows: g.rows,
@@ -2747,12 +2752,13 @@ export class WorldEngine {
         toScreenY,
         worldX: this.horseX,
         worldY: this.horseY + 6,
+        worldZ: this.isMounted ? this.z : this.worldMap.getWalkZ(this.horseX, this.horseY),
         worldTiltY: WORLD_TILT_Y,
         cols: g.cols,
         rows: g.rows,
         worldSpan: horseFrame.span,
         cellScreenSize: g.cellScreenSize,
-        surfaceDetail: this.isMounted ? .75 : 0,
+        surfaceDetail: .75,
         alphaMult: 0.78,
         isReflection: true,
         mirrorClipCheck: (rx, ry) => this.worldMap.isRenderWater(rx, ry),
@@ -2786,6 +2792,7 @@ export class WorldEngine {
         toScreenY,
         worldX: this.x,
         worldY: this.y + 6,
+        worldZ: this.z,
         worldTiltY: WORLD_TILT_Y,
         cols: g.cols,
         rows: g.rows,
@@ -3537,7 +3544,7 @@ export class WorldEngine {
       worldZ: horseZ,
       worldTiltY: WORLD_TILT_Y,
       cacheKey: 'local_mount',
-      surfaceDetail: this.isMounted ? 1 : 0,
+      surfaceDetail: 1,
       cols: mountGrid.cols,
       rows: mountGrid.rows,
       worldSpan: horseFrame.span,

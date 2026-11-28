@@ -38,7 +38,7 @@ function hash3(x, y, z) {
 
 // Fixed character coverage prevents detached armor and oversized sword stars.
 function compactSurfaceScale(sizeBias, isSil) {
-  return clamp(sizeBias || 1, .94, 1.06) * (isSil ? .98 : 1.04);
+  return clamp(sizeBias || 1, .98, 1.02);
 }
 
 // Character-only surface families. Keep these separate from the shared lighting
@@ -53,11 +53,13 @@ const CHARACTER_ALPHABETS = Object.freeze({
   3: ['vx/\\', 'xX<>', 'XV+x'],
   4: ['nu/\\', 'mwnu', 'MWmw'],
   5: ['()cu', 'Ccnu', 'UOCn'],
-  6: ['sz/\\', 'szSZ', 'SZ≋⌁']
+  6: ['sz/\\', 'szSZ', 'SZ≋⌁'],
+  7: ['vunn', 'nnuc', 'mMn∩'],
+  8: ['│╱│╲', '│╱╲│', '╱││╲']
 });
 
 function readableSurfaceGlyph(family, type, lit, spec, x, y, z, nx, ny, nz) {
-  family ||= type === 9 ? 2 : type === 1 ? 4 : type === 6 ? 5 : type === 4 ? 6 : 1;
+  family ||= type === 9 ? 2 : type === 1 ? 4 : type === 6 ? 5 : type === 4 ? 7 : 1;
   const alphabet = CHARACTER_ALPHABETS[family] || CHARACTER_ALPHABETS[1];
   const projectedY = ny * TILT_Y - nz * LIFT_Z;
   const direction = Math.abs(nx) > Math.abs(projectedY) * 1.5 ? 0
@@ -68,7 +70,11 @@ function readableSurfaceGlyph(family, type, lit, spec, x, y, z, nx, ny, nz) {
   const tone = lit + (family === 1 ? spec * .06 : 0) < .54 ? 0 : lit < .8 ? 1 : 2;
   // Anchor the texture to 3D surface patches, not the sample-grid indices or
   // elapsed time, so screen movement and screen LOD never reshuffle its weave.
-  const patch = Math.floor(x * 1.25) + Math.floor(y * .7 + z * 1.25) * 3;
+  // Mail links form alternating courses. Fur and cloth form long, calm stroke
+  // groups; varying the letter every tiny surface hit creates television noise.
+  const patch = family === 2 ? Math.floor((x + y) * .48) + (Math.floor(z * .52) & 1)
+    : family >= 7 ? Math.floor((x + y) * .25) + Math.floor(z * .18) * 2
+    : Math.floor(x * .38) + Math.floor(y * .28 + z * .48) * 3;
   return alphabet[tone][(patch + direction) & 3];
 }
 
@@ -703,8 +709,10 @@ export class Ascii3DBuffer {
     const isRefl = this.mirrorZ;
     const drawSurface = !isRefl && !glowMask && typeof renderer.drawLitGlyph === 'function'
       ? renderer.drawLitGlyph.bind(renderer)
-      : (x,y,size,ch,r,g,b,a,additive) => renderer.drawGlyph(x,y,size,ch,r,g,b,a,additive);
-    const zLiftAnchor = anchorZ * LIFT_Z;
+      : (x,y,size,ch,r,g,b,a,additive,wx,wy,wz,emissive,footprint,actorGlyph = 0) =>
+        actorGlyph ? renderer.drawGlyph(x,y,size,ch,r,g,b,a,additive,actorGlyph) : renderer.drawGlyph(x,y,size,ch,r,g,b,a,additive);
+    const projectedZ = isRefl ? -anchorZ * .86 : anchorZ;
+    const zLiftAnchor = projectedZ * LIFT_Z;
     const edgeThresh = Math.max(this.stepX, this.stepY) * 1.85;
 
     if (!isRefl) drawSurfaceMask(surfaceRuns(this), renderer, toScreenX, toScreenY, anchorX, anchorY, anchorZ, worldTiltY, Math.min(1, alphaMult + .025));
@@ -728,7 +736,7 @@ export class Ascii3DBuffer {
         const worldHitZ = anchorZ + this.wz[idx];
 
         if (mirrorClipCheck) {
-          if (!mirrorClipCheck(anchorX + lxLocal, anchorY + ly / worldTiltY)) continue;
+          if (!mirrorClipCheck(anchorX + lxLocal, anchorY + (ly - projectedZ * LIFT_Z) / worldTiltY)) continue;
         }
 
         const nx = this.nx[idx];
@@ -745,6 +753,8 @@ export class Ascii3DBuffer {
         const halfLen = Math.hypot(MOON_LX * 0.5, halfY, halfZ) || 1;
         const nDotH = clamp((nx * (MOON_LX * 0.5) + ny * halfY + nz * halfZ) / halfLen, 0, 1);
         const matType = this.mat[idx];
+        const compactSurface = this.surfaceStyle[idx] === 1 || this.surfaceStyle[idx] === 2;
+        const actorSurface = compactSurface && this.surfaceMaterial[idx] > 0;
         const specPow = matType === 2 ? 14 : matType === 6 ? 10 : 9;
         const spec = Math.pow(nDotH, specPow);
         const viewDot = clamp(ny * (-RAY_DY) + nz * (-RAY_DZ), 0, 1);
@@ -825,7 +835,7 @@ export class Ascii3DBuffer {
             stoneSeam = true;
             lit *= 0.72;
           }
-        } else if (matType === 4) {
+        } else if (matType === 4 && !actorSurface) {
           // 3D Silky Horse Coat / Wolf Fur / Flowing Mane
           const hFur = this.noise[idx] || hash3(worldHitX * 0.6, worldHitY * 0.6, worldHitZ * 0.6);
           lit = clamp(lit * (0.84 + hFur * 0.32), 0.26, 1.0);
@@ -848,8 +858,17 @@ export class Ascii3DBuffer {
           lit = clamp(lit * (0.84 + (scPat * 0.5 + 0.5) * 0.32), 0.26, 1.0);
         }
 
+        if (actorSurface) {
+          // Large, connected light and shade planes describe the anatomy.
+          // Fine fur noise, bright silhouette boosts and every-rivet glints
+          // otherwise turn a mounted character into a single sparkling clump.
+          lit = clamp(.14 + Math.pow(wrapM, 1.3) * .72 + hemi * .08 + warmLight * .32
+            + spec * (matType === 2 ? .16 : .035) + emissive, .14, 1);
+          if (isCrease && !isSil) lit *= .88;
+        }
+
         let ch;
-        if (this.surfaceStyle[idx] === 1) {
+        if (compactSurface) {
           ch = readableSurfaceGlyph(this.surfaceMaterial[idx], matType, lit, spec,
             this.wx[idx], this.wy[idx], this.wz[idx], nx, ny, nz);
         } else if (stoneSeam && lit < 0.75) {
@@ -900,8 +919,8 @@ export class Ascii3DBuffer {
           ch = clothRamp[ci];
         }
 
-        const effSpec = matType === 5 || matType === 8 ? 0 : matType === 4 ? spec * 0.35 : spec;
-        const shadeBoost = isRefl
+        const effSpec = matType === 5 || matType === 8 ? 0 : actorSurface ? spec * .55 : matType === 4 ? spec * 0.35 : spec;
+        const shadeBoost = actorSurface ? (this.surfaceStyle[idx] === 2 ? .52 + lit * .78 : .62 + lit * .74) : isRefl
           ? 0.86
           : matType === 5 || matType === 8
             ? 0.84 + lit * 0.92
@@ -910,10 +929,15 @@ export class Ascii3DBuffer {
               : matType === 2
                 ? 0.50 + lit * 0.98
                 : 0.54 + lit * 0.92;
-        const silRim = isSil && !isRefl && matType !== 8 ? 0.055 : 0;
-        let rOut = r * shadeBoost + warmLight * 0.19 + (rimColor ? rimColor[0] * silRim : silRim * 0.85) + effSpec * 0.17;
-        let gOut = g * shadeBoost + warmLight * 0.12 + (rimColor ? rimColor[1] * silRim : silRim * 0.92) + effSpec * 0.15;
-        let bOut = b * (shadeBoost + (isRefl ? 0.10 : 0)) - warmLight * 0.025 + (rimColor ? rimColor[2] * silRim : silRim) + effSpec * 0.12;
+        const silRim = isSil && !isRefl && matType !== 8 ? (actorSurface ? .018 : .055) : 0;
+        // Silver mail has a high diffuse albedo. Its dark holes already live in
+        // the glyph, and the GPU supplies world shadows; dimming it again like
+        // woven cloth makes both mounted chest and helmet disappear in grass.
+        const albedo = actorSurface && this.surfaceStyle[idx] === 1
+          ? this.surfaceMaterial[idx] === 2 ? 1.5 : this.surfaceMaterial[idx] === 1 ? 1.2 : 1 : 1;
+        let rOut = r * shadeBoost * albedo + warmLight * 0.19 + (rimColor ? rimColor[0] * silRim : silRim * 0.85) + effSpec * 0.17;
+        let gOut = g * shadeBoost * albedo + warmLight * 0.12 + (rimColor ? rimColor[1] * silRim : silRim * 0.92) + effSpec * 0.15;
+        let bOut = b * (shadeBoost + (isRefl ? 0.10 : 0)) * albedo - warmLight * 0.025 + (rimColor ? rimColor[2] * silRim : silRim) + effSpec * 0.12;
 
         if (emissive > 0.45) {
           rOut = Math.max(rOut, r * (0.85 + emissive * 0.45));
@@ -928,7 +952,7 @@ export class Ascii3DBuffer {
         }
 
         let drawSize = cellScreenSize;
-        if (this.surfaceStyle[idx] === 1) {
+        if (compactSurface) {
           // Keep adjacent armor samples touching and above the renderer cutoff;
           // bright sword edges no longer become oversized disconnected stars.
           drawSize = isRefl ? Math.max(.86, cellScreenSize * compactSurfaceScale(this.sz[idx], isSil))
@@ -948,7 +972,7 @@ export class Ascii3DBuffer {
         const sxScreen = toScreenX(anchorX + lxLocal) + waveScreenX;
         const syScreen = toScreenY(
           anchorY + (ly - (worldTiltY === 1.0 ? zLiftAnchor : 0)) / worldTiltY,
-          worldTiltY === 1.0 ? 0 : anchorZ
+          worldTiltY === 1.0 ? 0 : projectedZ
         );
 
         drawSurface(
@@ -964,7 +988,8 @@ export class Ascii3DBuffer {
           // is extracted from their bright core; only explicit ghosts are additive.
           glowMask,
           worldHitX, worldHitY, worldHitZ, emissive,
-          surfaceCellFootprint(this.stepX, this.stepY, nx, ny, nz)
+          surfaceCellFootprint(this.stepX, this.stepY, nx, ny, nz),
+          ...(actorSurface ? [1] : [])
         );
       }
     }
@@ -1007,6 +1032,8 @@ export class Ascii3DBuffer {
         const fresnel = Math.pow(1 - viewDot, 1.75);
 
         const matType = this.mat[idx];
+        const compactSurface = this.surfaceStyle[idx] === 1 || this.surfaceStyle[idx] === 2;
+        const actorSurface = compactSurface && this.surfaceMaterial[idx] > 0;
         const emissive = this.em[idx];
         let stoneSeam = false;
         let lit = clamp(0.29 + hemi * 0.14 + wrapM * 0.56 + fresnel * 0.07 + spec * (matType === 2 ? 0.24 : 0.08) + emissive, 0.27, 1.0);
@@ -1036,8 +1063,11 @@ export class Ascii3DBuffer {
           if (hEdge < 0.34) continue;
         }
 
+        if (actorSurface) lit = clamp(.14 + Math.pow(wrapM, 1.3) * .72 + hemi * .08
+          + spec * (matType === 2 ? .16 : .035) + emissive, .14, 1);
+
         let ch;
-        if (this.surfaceStyle[idx] === 1) {
+        if (compactSurface) {
           ch = readableSurfaceGlyph(this.surfaceMaterial[idx], matType, lit, spec,
             this.wx[idx], this.wy[idx], this.wz[idx], nx, ny, nz);
         } else if (stoneSeam && lit < 0.75) {
@@ -1070,11 +1100,13 @@ export class Ascii3DBuffer {
         const r = this.ar[idx];
         const g = this.ag[idx];
         const b = this.ab[idx];
-        const effSpec = matType === 5 || matType === 8 ? 0 : spec * 0.38;
-        const shadeBoost = isRefl ? 0.58 : (matType === 5 || matType === 8) ? 0.68 + lit * 0.78 : 0.52 + lit * 0.88;
-        let baseR = r * shadeBoost + effSpec * 0.32;
-        let baseG = g * shadeBoost + effSpec * 0.29;
-        let baseB = b * (shadeBoost + (isRefl ? 0.12 : 0)) + effSpec * 0.23;
+        const effSpec = matType === 5 || matType === 8 ? 0 : actorSurface ? spec * .32 : spec * 0.38;
+        const shadeBoost = actorSurface ? (this.surfaceStyle[idx] === 2 ? .52 + lit * .78 : .62 + lit * .74) : isRefl ? 0.58 : (matType === 5 || matType === 8) ? 0.68 + lit * 0.78 : 0.52 + lit * 0.88;
+        const albedo = actorSurface && this.surfaceStyle[idx] === 1
+          ? this.surfaceMaterial[idx] === 2 ? 1.5 : this.surfaceMaterial[idx] === 1 ? 1.2 : 1 : 1;
+        let baseR = r * shadeBoost * albedo + effSpec * 0.32;
+        let baseG = g * shadeBoost * albedo + effSpec * 0.29;
+        let baseB = b * (shadeBoost + (isRefl ? 0.12 : 0)) * albedo + effSpec * 0.23;
         if (emissive > 0.45) {
           baseR = Math.max(baseR, r * (0.85 + emissive * 0.45));
           baseG = Math.max(baseG, g * (0.85 + emissive * 0.45));
@@ -1082,7 +1114,7 @@ export class Ascii3DBuffer {
         }
 
         const hSize = hash3(Math.round(worldHitX * 0.7), Math.round(worldHitY * 0.7), Math.round(worldHitZ * 0.7));
-        const multiS = this.surfaceStyle[idx] === 1 ? compactSurfaceScale(this.sz[idx], isSil)
+        const multiS = compactSurface ? compactSurfaceScale(this.sz[idx], isSil)
           : lerp(0.84, 1.18, hSize) * (isSil ? 0.84 : emissive > 0.5 ? 1.28 : lit > 0.60 ? 1.14 : 0.90);
 
         cells.push({
@@ -1137,13 +1169,15 @@ export function flushBakedStaticCells(
   const { rows, isRefl, cells } = baked;
   const drawSurface = !isRefl && typeof renderer.drawLitGlyph === 'function'
     ? renderer.drawLitGlyph.bind(renderer)
-    : (x,y,size,ch,r,g,b,a,additive) => renderer.drawGlyph(x,y,size,ch,r,g,b,a,additive);
-  const zLiftAnchor = anchorZ * LIFT_Z;
+    : (x,y,size,ch,r,g,b,a,additive,wx,wy,wz,emissive,footprint,actorGlyph = 0) =>
+      actorGlyph ? renderer.drawGlyph(x,y,size,ch,r,g,b,a,additive,actorGlyph) : renderer.drawGlyph(x,y,size,ch,r,g,b,a,additive);
+  const projectedZ = isRefl ? -anchorZ * .86 : anchorZ;
+  const zLiftAnchor = projectedZ * LIFT_Z;
   if (!isRefl && baked.maskRuns) drawSurfaceMask(baked.maskRuns, renderer, toScreenX, toScreenY, anchorX, anchorY, anchorZ, worldTiltY, Math.min(1, alphaMult + .025));
 
   for (let i = 0; i < cells.length; i++) {
     const c = cells[i];
-    if (mirrorClipCheck && !mirrorClipCheck(anchorX + c.lxLocal, anchorY + c.ly / worldTiltY)) continue;
+    if (mirrorClipCheck && !mirrorClipCheck(anchorX + c.lxLocal, anchorY + (c.ly - projectedZ * LIFT_Z) / worldTiltY)) continue;
 
     const sway = windSway * Math.max(0, c.wz - anchorZ) / 55;
     const worldX = c.wx + sway;
@@ -1174,9 +1208,9 @@ export function flushBakedStaticCells(
       toScreenX(anchorX + c.lxLocal + sway) + waveScreenX,
       toScreenY(
         anchorY + (c.ly - (worldTiltY === 1.0 ? zLiftAnchor : 0)) / worldTiltY,
-        worldTiltY === 1.0 ? 0 : anchorZ
+        worldTiltY === 1.0 ? 0 : projectedZ
       ),
-      c.surfaceStyle === 1 ? (isRefl ? Math.max(.86, cellScreenSize * c.sMult)
+      c.surfaceStyle === 1 || c.surfaceStyle === 2 ? (isRefl ? Math.max(.86, cellScreenSize * c.sMult)
         : Math.max(1.55, cellScreenSize * c.sMult)) : cellScreenSize * (c.sMult || 1.0),
       c.ch,
       clamp(fogColor ? lerp(rOut, fogColor[0], fogAmt) : rOut, 0, 1),
@@ -1185,7 +1219,8 @@ export function flushBakedStaticCells(
       alphaMult * fadeRefl,
       false,
       worldX, c.wy, c.wz, c.emissive || 0,
-      c.footprint || surfaceCellFootprint(baked.stepX || 2, baked.stepY || 2, c.nx, c.ny, c.nz)
+      c.footprint || surfaceCellFootprint(baked.stepX || 2, baked.stepY || 2, c.nx, c.ny, c.nz),
+      ...((c.surfaceStyle === 1 || c.surfaceStyle === 2) && c.surfaceMaterial > 0 ? [1] : [])
     );
   }
 }

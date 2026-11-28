@@ -2,7 +2,7 @@ import { QUALITY } from './Performance.js';
 import { DirectionalLight, sunShadowGLSL, heightPackingGLSL } from './DirectionalLight.js';
 import { TerrainField, terrainVertexShader } from './TerrainField.js';
 import { resolveAtmosphere, atmosphereQuality, compositeFragmentShader } from './ShaderEffects.js';
-import { CHARSET, DENSITY_RAMP, GLYPH_FONT, createAtlasLayout } from './GlyphPalette.js';
+import { CHARSET, DENSITY_RAMP, GLYPH_FONT, ACTOR_CHARSET, ACTOR_GLYPH_OFFSET, ATLAS_GLYPHS, createAtlasLayout } from './GlyphPalette.js';
 export { CHARSET, DENSITY_RAMP } from './GlyphPalette.js';
 /**
  * Unicode character rendering (WebGL2 instancing + Canvas2D fallback).
@@ -13,12 +13,13 @@ const CHAR_TO_INDEX = new Map();
 for (let i = 0; i < CHARSET.length; i++) {
   CHAR_TO_INDEX.set(CHARSET[i], i);
 }
+const ACTOR_CHAR_TO_INDEX = new Map(Array.from(ACTOR_CHARSET, (ch, i) => [ch, ACTOR_GLYPH_OFFSET + i]));
 
 const MAX_INSTANCES = 262144;
 const FLOATS_PER_INSTANCE = 12; // x, y, size, glyphIndex, r, g, b, a
 
 function createGlyphAtlasCanvas(maxTextureSize = 2048) {
-  const count = CHARSET.length;
+  const count = ATLAS_GLYPHS.length;
   const layout = createAtlasLayout(count, maxTextureSize);
   const { cell, columns, rows } = layout;
   const canvas = document.createElement('canvas');
@@ -29,11 +30,11 @@ function createGlyphAtlasCanvas(maxTextureSize = 2048) {
 
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.font = `400 ${Math.round(cell * 0.82)}px ${GLYPH_FONT}`;
   ctx.fillStyle = '#ffffff';
 
   for (let i = 1; i < count; i++) {
-    const ch = CHARSET[i];
+    const ch = ATLAS_GLYPHS[i];
+    if (i === 1 || i === ACTOR_GLYPH_OFFSET) ctx.font = `${i < ACTOR_GLYPH_OFFSET ? 400 : 700} ${Math.round(cell * 0.82)}px ${GLYPH_FONT}`;
     const x = (i % columns) * cell, y = Math.floor(i / columns) * cell;
     // Each cell is clipped: wide fallback-font symbols cannot bleed into neighbours.
     ctx.save(); ctx.beginPath(); ctx.rect(x + 2, y + 2, cell - 4, cell - 4); ctx.clip();
@@ -476,12 +477,13 @@ export class PureAsciiEngine {
     }
   }
 
-  drawGlyph(x, y, size, ch, r, g, b, a = 1.0, additive = false) {
+  drawGlyph(x, y, size, ch, r, g, b, a = 1.0, additive = false, actorGlyph = 0) {
     if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(size) || !Number.isFinite(a)
       || !Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) return;
     if (a <= 0.025 || size < 0.8) return;
     if (x < -size || x > this.width + size || y < -size || y > this.height + size) return;
-    const idx = CHAR_TO_INDEX.get(ch) ?? CHAR_TO_INDEX.get('?');
+    const idx = actorGlyph > 0 ? (ACTOR_CHAR_TO_INDEX.get(ch) ?? CHAR_TO_INDEX.get(ch) ?? CHAR_TO_INDEX.get('?'))
+      : (CHAR_TO_INDEX.get(ch) ?? CHAR_TO_INDEX.get('?'));
     if (idx === undefined || idx === 0) return;
 
     if (additive) {
@@ -513,14 +515,14 @@ export class PureAsciiEngine {
     }
   }
 
-  drawLitGlyph(x, y, size, ch, r, g, b, a, additive, wx, wy, wz, emissive = 0, footprint = 2) {
+  drawLitGlyph(x, y, size, ch, r, g, b, a, additive, wx, wy, wz, emissive = 0, footprint = 2, actorGlyph = 0) {
     if (![wx, wy, wz, footprint].every(Number.isFinite) || additive) {
-      this.drawGlyph(x, y, size, ch, r, g, b, a, additive); return;
+      this.drawGlyph(x, y, size, ch, r, g, b, a, additive, actorGlyph); return;
     }
     // Shadow casters survive screen culling: their projected shadow can lie in view.
     if (a > .025) this.directionalLight?.capture(wx, wy, wz, footprint);
     const before = this.normalCount;
-    this.drawGlyph(x, y, size, ch, r, g, b, a, false);
+    this.drawGlyph(x, y, size, ch, r, g, b, a, false, actorGlyph);
     if (this.normalCount > before) this.normalBuf.set([wx, wy, wz, Number.isFinite(emissive) ? Math.max(0, emissive) : 0], before * FLOATS_PER_INSTANCE + 8);
   }
 
@@ -659,7 +661,7 @@ export class PureAsciiEngine {
 
       const drawBatch = (buf, count, isGlow) => {
         ctx.globalCompositeOperation = isGlow ? 'lighter' : 'source-over';
-        let lastBucket = -1;
+        let lastBucket = -1, lastWeight = -1;
         for (let i = 0; i < count; i++) {
           const off = i * FLOATS_PER_INSTANCE;
           if (buf[off + 3] < 0) {
@@ -669,14 +671,15 @@ export class PureAsciiEngine {
           }
           const sz = buf[off + 2];
           const bucket = Math.round(sz);
-          if (bucket !== lastBucket) {
-            lastBucket = bucket;
-            ctx.font = `400 ${bucket}px ${GLYPH_FONT}`;
+          const glyphIndex = buf[off + 3], weight = glyphIndex >= ACTOR_GLYPH_OFFSET ? 700 : 400;
+          if (bucket !== lastBucket || weight !== lastWeight) {
+            lastBucket = bucket; lastWeight = weight;
+            ctx.font = `${weight} ${bucket}px ${GLYPH_FONT}`;
           }
           ctx.fillStyle = `rgba(${Math.round(buf[off + 4] * 255)},${Math.round(buf[off + 5] * 255)},${Math.round(
             buf[off + 6] * 255
           )},${buf[off + 7].toFixed(2)})`;
-          ctx.fillText(CHARSET[buf[off + 3]], buf[off], buf[off + 1], sz * .84);
+          ctx.fillText(ATLAS_GLYPHS[glyphIndex], buf[off], buf[off + 1], sz * .84);
         }
       };
 

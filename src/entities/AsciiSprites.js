@@ -1221,7 +1221,8 @@ export function renderCraftPreviewScene(renderer, width, height, yawAngle, zoomS
         yawTurn: yawAngle,
         elapsed,
         showMountBody: false,
-        showRiderBody: true
+        showRiderBody: true,
+        previewFocusSlot: focused ? build.craftFocusSlot : null
       });
     }
   });

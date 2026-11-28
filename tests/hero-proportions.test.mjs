@@ -49,9 +49,10 @@ test('standing knight retains an adult head scale, a tapered waist and separate 
   const buf = Object.fromEntries(['addEllipsoid', 'addCapsule', 'addBox', 'addTri'].map(name => [name, (...args) => shapes.push({ name, args })]));
   buildHeroKnight3D(buf, { isMounted: false, showMountBody: false, showRiderBody: true });
   const ellipsoids = shapes.filter(s => s.name === 'addEllipsoid');
-  const skin = ellipsoids.filter(s => s.args[6]?.typeId === 6);
-  const headTop = Math.max(...skin.map(s => s.args[2] + s.args[5]));
-  const headBottom = Math.min(...skin.map(s => s.args[2] - s.args[5]));
+  const coif = ellipsoids.find(s => s.args[2] > 37 && s.args[3] === 2.9 && s.args[4] === 2.7);
+  assert.ok(coif, 'the closed helmet must retain a complete adult head volume');
+  const headTop = coif.args[2] + coif.args[5];
+  const headBottom = coif.args[2] - coif.args[5];
   assert.ok(headTop / (headTop - headBottom) > 5, 'oversized childlike head');
   const greaves = shapes.filter(s => s.name === 'addCapsule' && s.args[2] > 7 && s.args[2] < 12 && s.args[5] === 2);
   assert.equal(greaves.length, 2, 'two separate lower legs');
@@ -61,6 +62,9 @@ test('standing knight retains an adult head scale, a tapered waist and separate 
   assert.ok(waist && chest && waist.args[4] < chest.args[4] * .8, 'the waist must narrow below the chest');
   assert.ok(chest.args[4] * 2 >= 10 && chest.args[4] * 2 <= 12, 'adult athletic chest, neither emaciated nor barrel-shaped');
   assert.ok(headTop > 39 && waist.args[4] * 2 < 8.2, 'retain the tall figure and a defined waist');
+  const visor = shapes.find(s => s.name === 'addBox' && s.args[6]?.surfaceMaterial === 5 && s.args[2] > 37);
+  assert.ok(visor && Math.max(visor.args[6].r, visor.args[6].g, visor.args[6].b) < .1,
+    'a recessed opaque visor must separate the bright helm from its dark face');
 });
 
 test('stallion has four independent hooves, long shins and an elevated head', () => {

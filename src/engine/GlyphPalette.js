@@ -7,6 +7,12 @@ export const CHARSET = Array.from(new Set(BASE + SYMBOLS + CYRILLIC + '┄✿❀
 export const DENSITY_RAMP = ' ·∙,:;∷≃=+*▰▓◆';
 export const GLYPH_FONT = 'Consolas, "Cascadia Mono", "Segoe UI Symbol", "DejaVu Sans Mono", monospace';
 
+// Actor glyphs get their own heavier ink bank. Existing world/text indices stay
+// unchanged, and only the small material alphabet is duplicated in the atlas.
+export const ACTOR_CHARSET = Array.from(new Set('╱╲│─[≡]◊+#▰oc∩∪⊙8∞&vx/\\X<>V+nu/\\mwMW()cuCnUOsz/\\SZ≋⌁?')).join('');
+export const ACTOR_GLYPH_OFFSET = CHARSET.length;
+export const ATLAS_GLYPHS = CHARSET + ACTOR_CHARSET;
+
 export function createAtlasLayout(count, maxTextureSize = 2048, preferredCell = 56) {
   if (!Number.isInteger(count) || count < 1 || !Number.isFinite(maxTextureSize) || maxTextureSize < 8) throw new RangeError('Invalid glyph atlas dimensions');
   const limit = Math.floor(maxTextureSize);
