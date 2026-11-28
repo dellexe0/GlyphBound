@@ -123,8 +123,9 @@ const mpCopyBtn = document.getElementById('mp-copy-btn');
 
 const I18N = {
   ru: {
-    menuTitle: 'ASHEN SCRIPT · ЖИВОЙ МИР СИМВОЛОВ',
-    menuSub: 'Расколотый полумесяц • Unicode ARPG • Живые патрули',
+    menuTitle: 'GLYPHBOUND · КЛЯТВА ПЕПЛА',
+    documentTitle: 'GLYPHBOUND — Клятва пепла',
+    menuSub: 'Мир, сотканный из символов • Unicode ARPG • Живые патрули',
     lang: 'Язык / Language:',
     arch: 'Класс героя:',
     detail: 'Детализация ASCII:',
@@ -145,7 +146,7 @@ const I18N = {
     hint: 'WASD: Движение • Shift: Галоп • ЛКМ/1-4: Удары • Space: Рывок • F: Конь • G: Подзыв/отмена • E: Действие • Колесо: Зум',
     classes: { knight: 'Рыцарь', berserker: 'Берсерк', bulwark: 'Оплот', assassin: 'Ассасин' },
     details: { '3.5': 'Высокая', '4.0': 'Средняя', '4.7': 'Крупная' },
-    weathers: { clear: 'Ясная ночь', storm: 'Гроза', ashstorm: 'Пепельная буря' },
+    weathers: { clear: 'Ясно', storm: 'Гроза', ashstorm: 'Пепельная буря' },
     on: 'ВКЛ',
     off: 'ВЫКЛ',
     btnCraft: '[K] Крафт',
@@ -169,8 +170,9 @@ const I18N = {
     sTree: '0 Древо'
   },
   en: {
-    menuTitle: 'ASHEN SCRIPT · A LIVING GLYPH WORLD',
-    menuSub: 'Shattered Crescent • Unicode ARPG • Living patrols',
+    menuTitle: 'GLYPHBOUND · ASHEN VOW',
+    documentTitle: 'GLYPHBOUND — Ashen Vow',
+    menuSub: 'A world woven from glyphs • Unicode ARPG • Living patrols',
     lang: 'Language / Язык:',
     arch: 'Archetype:',
     detail: 'ASCII Detail:',
@@ -191,7 +193,7 @@ const I18N = {
     hint: 'WASD: Move • Shift: Sprint • LMB/1-4: Skills • Space: Dash • F: Mount • G: Call/cancel • E: Interact • Wheel: Zoom',
     classes: { knight: 'Knight', berserker: 'Berserker', bulwark: 'Bulwark', assassin: 'Assassin' },
     details: { '3.5': 'High', '4.0': 'Balanced', '4.7': 'Bold' },
-    weathers: { clear: 'Clear Night', storm: 'Storm', ashstorm: 'Ash Tempest' },
+    weathers: { clear: 'Clear Skies', storm: 'Storm', ashstorm: 'Ash Tempest' },
     on: 'ON',
     off: 'OFF',
     btnCraft: '[K] Craft',
@@ -331,6 +333,7 @@ function updateMobileControlsVisibility() {
 
 function applyLocalization() {
   const t = I18N[currentLang] || I18N.ru;
+  document.title = t.documentTitle;
   menuTitleEl.textContent = t.menuTitle;
   menuSubEl.textContent = t.menuSub;
   lblLangEl.textContent = t.lang;
