@@ -34,7 +34,9 @@ export function resolveAtmosphere(options = {}) {
     heat: value('heat', 0, 1), cold: value('cold', 0, 1), humidity: value('humidity', 0, 1),
     sun: value('sun', 0, 1.5), clouds: value('clouds', 0, 1), shadowStrength: value('shadowStrength', 0, .95),
     sunColor: preset.sunColor.map((channel, i) => clamp(options.sunColor?.[i], 0, 1.5, channel)),
-    rain: clamp(options.rain, 0, 1, 0), fog: preset.fog.slice() };
+    rain: clamp(options.rain, 0, 1, 0),
+    windX: clamp(options.windX, -90, 90, 5), windY: clamp(options.windY, -90, 90, 1.5),
+    fog: preset.fog.map((channel, i) => clamp(options.fog?.[i], 0, 1, channel)) };
 }
 
 export function atmosphereQuality(level) { return level === 'low' ? .3 : level === 'balanced' ? .65 : 1; }

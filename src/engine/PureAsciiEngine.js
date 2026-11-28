@@ -179,7 +179,7 @@ export class PureAsciiEngine {
     this.uAtlasGridLoc = gl.getUniformLocation(this.glyphProg, 'uAtlasGrid');
     this.uAtlasLoc = gl.getUniformLocation(this.glyphProg, 'uAtlas');
     this.terrainProg = link(terrainVertexShader, fsGlyph);
-    this.terrainUniforms = Object.fromEntries(['uViewport', 'uCamera', 'uTime', 'uAtlasGrid', 'uDensity', 'uHero', 'uShadowCount', 'uShadows', 'uAtlas', 'uRain', 'uSplashGlyph', 'uClimate', 'uFxQuality'].map(name => [name, gl.getUniformLocation(this.terrainProg, name)]));
+    this.terrainUniforms = Object.fromEntries(['uViewport', 'uCamera', 'uTime', 'uAtlasGrid', 'uDensity', 'uHero', 'uShadowCount', 'uShadows', 'uAtlas', 'uRain', 'uSplashGlyph', 'uClimate', 'uFxQuality', 'uWind'].map(name => [name, gl.getUniformLocation(this.terrainProg, name)]));
     this.terrainShadows = new Float32Array(24 * 4);
     this.directionalLight = new DirectionalLight(gl);
     this.glyphLightU = this.directionalLight.uniforms(this.glyphProg);
@@ -405,7 +405,7 @@ export class PureAsciiEngine {
     this.directionalLight?.prepare(map, cam, this.quality, this.atmosphere, elapsed);
     this.terrainField.prepare(cam, tile => {
       if (this.gl) { this.gl.deleteVertexArray(tile.vao); this.gl.deleteBuffer(tile.vbo); }
-    });
+    }, this.quality);
     this.terrainCount = this.terrainField.count;
     // Prioritize nearby contact shadows over distant canopy silhouettes.
     this.terrainCasters = shadows.slice().sort((a, b) =>
@@ -413,11 +413,25 @@ export class PureAsciiEngine {
     if (!this.gl) {
       const sx = x => (x - cam.x) * cam.zoom + cam.vw / 2;
       const sy = (y, z) => ((y - cam.y) * .62 - z * .92) * cam.zoom + cam.vh / 2;
+      const wind = this.atmosphere, speed = Math.hypot(wind.windX, wind.windY);
+      const windX = speed > .01 ? wind.windX / speed : .96;
+      const windY = speed > .01 ? wind.windY / speed : .28;
       for (const tile of this.terrainField.visible) for (let i = 0; i < tile.data.length; i += 12) {
         const d = tile.data;
         if (d[i + 3] === 1 && d[i + 6] > (this.quality === 'low' ? .55 : .85)) continue;
-        const wave = d[i + 3] === 1 ? Math.sin(d[i] * .035 + d[i + 1] * .021 + elapsed * 1.6) : 0;
-        this.drawGlyph(sx(d[i] + wave), sy(d[i + 1], d[i + 2]), d[i + 4] * cam.zoom, CHARSET[d[i + 5]], d[i + 8], d[i + 9], d[i + 10], d[i + 11]);
+        const plant = d[i + 3] === 1;
+        const wave = plant ? Math.sin(d[i] * .035 + d[i + 1] * .021 + elapsed * (1.35 + Math.min(1.2, speed * .025))) : 0;
+        const gust = .55 + .45 * Math.sin(d[i] * .009 - d[i + 1] * .014 + elapsed * .72);
+        const bend = wave * (.32 + Math.min(1.8, speed * .035) * gust) * (.45 + d[i + 7] * .16);
+        let x = d[i] + windX * bend, y = d[i + 1] + windY * bend, z = d[i + 2] - Math.abs(bend) * .13;
+        if (plant) {
+          const contact = Math.max(0, 1 - Math.hypot(x - hero.x, y - hero.y) / Math.max(1, hero.radius));
+          x += Math.sign(x - hero.x) * contact * 5; z -= contact * d[i + 7] * .85;
+        }
+        const light = plant ? .91 + .09 * wave : 1;
+        const wet = d[i + 3] === 0 ? (hero.rain || 0) * .7 : 0;
+        this.drawGlyph(sx(x), sy(y, z), d[i + 4] * cam.zoom, CHARSET[d[i + 5]],
+          d[i + 8] * light * (1 - wet * .33), d[i + 9] * light * (1 - wet * .26), d[i + 10] * light * (1 - wet * .20), d[i + 11]);
       }
     }
   }
@@ -434,6 +448,7 @@ export class PureAsciiEngine {
     gl.uniform1f(u.uTime, this.terrainTime);
     gl.uniform1f(u.uRain, this.terrainHero.rain || 0);
     const a = this.atmosphere;
+    gl.uniform2f(u.uWind, a.windX, a.windY);
     gl.uniform4f(u.uClimate, a.heat, a.cold, a.humidity, a.rain);
     gl.uniform1f(u.uFxQuality, atmosphereQuality(this.quality));
     gl.uniform1f(u.uSplashGlyph, CHAR_TO_INDEX.get('◦'));

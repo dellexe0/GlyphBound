@@ -13,27 +13,60 @@ const hash = (x, y, seed = 0) => {
 // Ground and vegetation are deliberately independent. Ruins are stone and leaf
 // litter with a few weeds, rather than the same meadow recolored twelve times.
 export const SURFACES = {
-  waterfall_glade: { ground: [0.085, 0.19, 0.13], plant: [0.22, 0.53, 0.31], accent: [0.91, 0.66, 0.75], density: 0.68, height: 3.0, glyphs: '··,∙,:', accents: '✧❧♧', scatter: 0.018 },
-  darkwood: { ground: [0.07, 0.15, 0.115], plant: [0.18, 0.40, 0.27], accent: [0.41, 0.65, 0.51], density: 0.48, height: 2.4, glyphs: '·∙,∷;', accents: '☘❧', scatter: 0.035 },
-  elderwood_ridge: { ground: [0.07, 0.18, 0.17], plant: [0.20, 0.48, 0.42], accent: [0.39, 0.81, 0.76], density: 0.45, height: 2.7, glyphs: '·∙,:∷', accents: '✧♧', scatter: 0.022 },
-  spider_hollow: { ground: [0.14, 0.13, 0.19], plant: [0.32, 0.31, 0.43], accent: [0.61, 0.63, 0.73], density: 0.24, height: 1.8, glyphs: '··,∷:', accents: '⌁⠶', scatter: 0.026 },
-  mire_harbor: { ground: [0.075, 0.17, 0.19], plant: [0.27, 0.47, 0.31], accent: [0.26, 0.76, 0.64], density: 0.38, height: 3.4, glyphs: '·∙,⌁:', accents: '◦❧', scatter: 0.025 },
-  crimson_crag: { ground: [0.23, 0.13, 0.075], plant: [0.60, 0.31, 0.12], accent: [0.94, 0.49, 0.17], density: 0.40, height: 2.3, glyphs: '·∙,∷:', accents: '❧▰', scatter: 0.055 },
-  sunken_bastion: { ground: [0.18, 0.23, 0.26], plant: [0.29, 0.43, 0.30], accent: [0.55, 0.67, 0.64], density: 0.22, height: 1.6, glyphs: '·∙:─┄', accents: '▱⌑', scatter: 0.018 },
-  sunken_crypt: { ground: [0.24, 0.17, 0.29], plant: [0.33, 0.43, 0.47], accent: [0.65, 0.67, 0.78], density: 0.15, height: 1.4, glyphs: '·∙:─┼', accents: '†◇', scatter: 0.016 },
-  high_ground: { ground: [0.23, 0.27, 0.33], plant: [0.36, 0.47, 0.43], accent: [0.66, 0.76, 0.84], density: 0.23, height: 1.6, glyphs: '·∙:─∷', accents: '▱◦', scatter: 0.022 },
-  ashen_peak: { ground: [0.24, 0.18, 0.16], plant: [0.38, 0.30, 0.20], accent: [1.0, 0.38, 0.10], density: 0.11, height: 1.1, glyphs: '··∙─∷', accents: '✦⋄', scatter: 0.009 },
-  pale_citadel: { ground: [0.32, 0.36, 0.43], plant: [0.35, 0.48, 0.46], accent: [0.64, 0.82, 0.95], density: 0.09, height: 1.2, glyphs: '·∙:─┼', accents: '⟡◇', scatter: 0.020 },
-  obelisk_sanctum: { ground: [0.29, 0.12, 0.16], plant: [0.49, 0.28, 0.18], accent: [0.92, 0.52, 0.20], density: 0.14, height: 1.3, glyphs: '·∙:─∷', accents: '✦⌖', scatter: 0.018 },
-  silverwood: { ground: [0.10, 0.21, 0.21], plant: [0.28, 0.58, 0.53], accent: [0.68, 0.94, 0.87], density: 0.44, height: 2.6, glyphs: '·∙,∷:', accents: '☘✧', scatter: 0.025 },
-  blossom_reach: { ground: [0.16, 0.21, 0.15], plant: [0.35, 0.59, 0.31], accent: [0.95, 0.52, 0.69], density: 0.60, height: 2.4, glyphs: '·∙,:∷', accents: '✿❀✧', scatter: 0.055 },
-  amber_dunes: { ground: [0.39, 0.27, 0.12], plant: [0.56, 0.43, 0.19], accent: [0.90, 0.68, 0.28], density: 0.12, height: 1.4, glyphs: '·∙∿⌁:', accents: '⋄◦', scatter: 0.025 },
-  drowned_coast: { ground: [0.10, 0.23, 0.26], plant: [0.25, 0.53, 0.45], accent: [0.41, 0.88, 0.89], density: 0.34, height: 3.0, glyphs: '·∙∿⌁:', accents: '◦♧', scatter: 0.030 },
-  storm_reach: { ground: [0.21, 0.16, 0.32], plant: [0.42, 0.32, 0.53], accent: [0.76, 0.54, 0.98], density: 0.14, height: 1.7, glyphs: '·∙:─∷', accents: '⟡✦', scatter: 0.027 },
-  frost_march: { ground: [0.36, 0.43, 0.51], plant: [0.43, 0.60, 0.65], accent: [0.78, 0.94, 1.0], density: 0.09, height: 1.1, glyphs: '·∙:─∷', accents: '✧⋄', scatter: 0.034 }
+  waterfall_glade: { ground: [0.085, 0.19, 0.13], plant: [0.22, 0.53, 0.31], accent: [0.91, 0.66, 0.75], density: 0.94, height: 6.4, glyphs: '··,∙,:', accents: '✿❧♧', scatter: 0.045 },
+  darkwood: { ground: [0.07, 0.15, 0.115], plant: [0.18, 0.40, 0.27], accent: [0.41, 0.65, 0.51], density: 0.72, height: 4.8, glyphs: '·∙,∷;', accents: '☘❧', scatter: 0.045 },
+  elderwood_ridge: { ground: [0.07, 0.18, 0.17], plant: [0.20, 0.48, 0.42], accent: [0.39, 0.81, 0.76], density: 0.70, height: 5.8, glyphs: '·∙,:∷', accents: '✧♧', scatter: 0.040 },
+  spider_hollow: { ground: [0.14, 0.13, 0.19], plant: [0.32, 0.31, 0.43], accent: [0.61, 0.63, 0.73], density: 0.30, height: 3.0, glyphs: '··,∷:', accents: '⌁⠶', scatter: 0.035 },
+  mire_harbor: { ground: [0.075, 0.17, 0.19], plant: [0.27, 0.47, 0.31], accent: [0.26, 0.76, 0.64], density: 0.78, height: 8.4, glyphs: '·∙,⌁:', accents: '◦❧', scatter: 0.050 },
+  crimson_crag: { ground: [0.23, 0.13, 0.075], plant: [0.60, 0.31, 0.12], accent: [0.94, 0.49, 0.17], density: 0.64, height: 5.2, glyphs: '·∙,∷:', accents: '❧▰', scatter: 0.065 },
+  sunken_bastion: { ground: [0.18, 0.23, 0.26], plant: [0.29, 0.43, 0.30], accent: [0.55, 0.67, 0.64], density: 0.28, height: 3.0, glyphs: '·∙:─┄', accents: '▱⌑', scatter: 0.025 },
+  sunken_crypt: { ground: [0.24, 0.17, 0.29], plant: [0.33, 0.43, 0.47], accent: [0.65, 0.67, 0.78], density: 0.16, height: 2.1, glyphs: '·∙:─┼', accents: '†◇', scatter: 0.020 },
+  high_ground: { ground: [0.23, 0.27, 0.33], plant: [0.36, 0.47, 0.43], accent: [0.66, 0.76, 0.84], density: 0.28, height: 3.4, glyphs: '·∙:─∷', accents: '▱◦', scatter: 0.028 },
+  ashen_peak: { ground: [0.24, 0.18, 0.16], plant: [0.38, 0.30, 0.20], accent: [1.0, 0.38, 0.10], density: 0.10, height: 1.8, glyphs: '··∙─∷', accents: '✦⋄', scatter: 0.015 },
+  pale_citadel: { ground: [0.32, 0.36, 0.43], plant: [0.35, 0.48, 0.46], accent: [0.64, 0.82, 0.95], density: 0.09, height: 2.0, glyphs: '·∙:─┼', accents: '⟡◇', scatter: 0.025 },
+  obelisk_sanctum: { ground: [0.29, 0.12, 0.16], plant: [0.49, 0.28, 0.18], accent: [0.92, 0.52, 0.20], density: 0.17, height: 2.4, glyphs: '·∙:─∷', accents: '✦⌖', scatter: 0.025 },
+  silverwood: { ground: [0.10, 0.21, 0.21], plant: [0.28, 0.58, 0.53], accent: [0.68, 0.94, 0.87], density: 0.76, height: 6.0, glyphs: '·∙,∷:', accents: '☘✧', scatter: 0.045 },
+  blossom_reach: { ground: [0.16, 0.21, 0.15], plant: [0.35, 0.59, 0.31], accent: [0.95, 0.52, 0.69], density: 0.90, height: 5.8, glyphs: '·∙,:∷', accents: '✿❀✧', scatter: 0.110 },
+  amber_dunes: { ground: [0.39, 0.27, 0.12], plant: [0.56, 0.43, 0.19], accent: [0.90, 0.68, 0.28], density: 0.17, height: 3.5, glyphs: '·∙∿⌁:', accents: '⋄◦', scatter: 0.035 },
+  drowned_coast: { ground: [0.10, 0.23, 0.26], plant: [0.25, 0.53, 0.45], accent: [0.41, 0.88, 0.89], density: 0.70, height: 7.6, glyphs: '·∙∿⌁:', accents: '◦♧', scatter: 0.045 },
+  storm_reach: { ground: [0.21, 0.16, 0.32], plant: [0.42, 0.32, 0.53], accent: [0.76, 0.54, 0.98], density: 0.24, height: 3.6, glyphs: '·∙:─∷', accents: '⟡✦', scatter: 0.035 },
+  frost_march: { ground: [0.36, 0.43, 0.51], plant: [0.43, 0.60, 0.65], accent: [0.78, 0.94, 1.0], density: 0.14, height: 2.8, glyphs: '·∙:─∷', accents: '✧⋄', scatter: 0.040 }
 };
 
-export function bakeTerrainTile(map, tx, ty, glyphIndex, lod = 1) {
+// Low foliage, seed heads and mineral litter give each biome a different
+// silhouette, rather than changing only the colour of an identical lawn.
+export const FLORA = {
+  waterfall_glade: { blades: '│╱╲╵', undergrowth: '♧☘❧', litter: '◦⋄', cover: .21, tufts: .70 },
+  darkwood: { blades: '╱╲│❧', undergrowth: '❧❦☙', litter: '⌁⠶', cover: .30, tufts: .48 },
+  elderwood_ridge: { blades: '╱│╲⌇', undergrowth: '❦♧❧', litter: '⋄◦', cover: .25, tufts: .55 },
+  spider_hollow: { blades: '╵╲╱⌇', undergrowth: '⠶☙⌁', litter: '⠶⌁', cover: .19, tufts: .16 },
+  mire_harbor: { blades: '│⌇╷╵', undergrowth: '❧♧⌁', litter: '◦⌁', cover: .26, tufts: .72 },
+  crimson_crag: { blades: '╱╲╵│', undergrowth: '❧☙♧', litter: '⋄▱', cover: .19, tufts: .45 },
+  sunken_bastion: { blades: '╵╱╲', undergrowth: '♧⌁❧', litter: '▱⌑', cover: .14, tufts: .12 },
+  sunken_crypt: { blades: '╵╷╲', undergrowth: '⠶⌁', litter: '◇⌑', cover: .10, tufts: .04 },
+  high_ground: { blades: '╱╲╵', undergrowth: '♧☙', litter: '▱⋄', cover: .15, tufts: .14 },
+  ashen_peak: { blades: '╵╷╲', undergrowth: '⌁∷', litter: '⋄▱', cover: .04, tufts: 0 },
+  pale_citadel: { blades: '╵╷╱', undergrowth: '⌁♧', litter: '◇▱', cover: .06, tufts: 0 },
+  obelisk_sanctum: { blades: '╷╱╲', undergrowth: '☙⌁', litter: '⋄▱', cover: .09, tufts: .05 },
+  silverwood: { blades: '│╱╲⌇', undergrowth: '❦☘♧', litter: '◦⋄', cover: .28, tufts: .62 },
+  blossom_reach: { blades: '│╱╲╵', undergrowth: '☘♧❧', litter: '◦☙', cover: .23, tufts: .62 },
+  amber_dunes: { blades: '╱╲⌇', undergrowth: '╵☙', litter: '∿⋄', cover: .08, tufts: .08 },
+  drowned_coast: { blades: '⌇│╱╵', undergrowth: '❧♧⌁', litter: '◦∘', cover: .22, tufts: .60 },
+  storm_reach: { blades: '╱╲⌇', undergrowth: '☙♧', litter: '◇⋄', cover: .13, tufts: .10 },
+  frost_march: { blades: '╵╱╲', undergrowth: '⌁☙', litter: '⋄◦', cover: .09, tufts: .04 }
+};
+
+const DETAIL_QUALITY = {
+  low: { density: .66, tufts: 0, cover: 0 },
+  balanced: { density: .86, tufts: .42, cover: .45 },
+  high: { density: 1, tufts: 1, cover: 1 }
+};
+const qualityName = quality => Object.hasOwn(DETAIL_QUALITY, quality) ? quality : 'high';
+const pick = (alphabet, h) => alphabet[Math.min(alphabet.length - 1, Math.floor(h * alphabet.length))];
+
+export function bakeTerrainTile(map, tx, ty, glyphIndex, lod = 1, quality = 'high') {
+  lod = lod >= 4 ? 4 : lod >= 2 ? 2 : 1;
+  const detail = DETAIL_QUALITY[qualityName(quality)];
   const cells = [];
   const add = (x, y, z, kind, size, ch, h, r, g, b, alpha, height = 0) =>
     cells.push(x, y, z, kind, size * lod, glyphIndex(ch), h, height, r, g, b, alpha);
@@ -43,46 +76,73 @@ export function bakeTerrainTile(map, tx, ty, glyphIndex, lod = 1) {
     const x = tx * TILE + col * STEP_X + STEP_X * lod * 0.5;
     const y = ty * TILE + row * STEP_Y + STEP_Y * lod * 0.5;
     const elev = map.getElevation(x, y), z = map.getTerrainZ(x, y, elev);
-    if (elev <= 0.015 && !map.isOnBridge(x, y)) {
+    const bridge = map.isOnBridge(x, y);
+    if (elev <= 0.015 && !bridge) {
       // Regular horizontal rows make a continuous, dark reflecting surface.
       add(x, y, 0, 2, h > .95 ? 5.5 : 5.1, h > .93 ? '≋' : h > 0.68 ? '⌁' : h > 0.35 ? '─' : '·', h2,
         0.20, 0.38, 0.49, 0.55 + h * 0.25);
       continue;
     }
     const road = map.getRoadFactor(x, y);
-    const surface = SURFACES[map.getSurfaceBiomeId?.(x, y) || map.getBiomeId(x, y)] || SURFACES.waterfall_glade;
+    const biome = map.getSurfaceBiomeId?.(x, y) || map.getBiomeId(x, y);
+    const surface = SURFACES[biome] || SURFACES.waterfall_glade;
+    const flora = FLORA[biome] || FLORA.waterfall_glade;
     const north = map.getTerrainZ(x, y - 4), south = map.getTerrainZ(x, y + 4);
     const slope = south - north;
     const stone = elev > 0.57 || Math.abs(slope) > 9;
     const shade = clamp(0.62 + slope * 0.035 + h * 0.25, 0.35, 1);
-    if (stone || road > 0.55) {
+    if (stone || road > 0.55 || bridge) {
       const brightness = (stone ? 0.39 : 0.38) * shade;
       const glyphs = stone ? '·∙:∷─▱┄◇' : '·∙∷─◦';
       add(x, y, z, 0, 5.5, glyphs[Math.floor(h2 * glyphs.length)], h,
         brightness * (stone ? 0.9 : 1.13), brightness, brightness * (stone ? 1.02 : 0.78), 0.94);
-      // Small moss islands break the strata without turning the rock green.
-      if (stone && h2 > 0.16) continue;
-      if (!stone) continue;
     } else {
       const light = (0.80 + h * 0.4) * shade;
       add(x, y, z, 0, 5, surface.glyphs[Math.floor(h2 * surface.glyphs.length)], h,
         surface.ground[0] * light, surface.ground[1] * light, surface.ground[2] * light, 0.91);
     }
-    const clump = 0.5 + Math.sin(x * 0.041 + Math.cos(y * 0.025) * 2) * Math.cos(y * 0.033) * 0.5;
-    if (h > 1 - surface.scatter) add(x, y, z + 0.7, 0, 4.3,
-      surface.accents[Math.floor(h2 * surface.accents.length)], h,
-      surface.accent[0] * shade, surface.accent[1] * shade, surface.accent[2] * shade, 0.82);
-    // Unplanted patches let the ground, paths and feet read clearly. Clumps
-    // cluster naturally while the overall instance budget falls substantially.
-    if (h2 > surface.density * (0.65 + clump * 0.5)) continue;
-    const light = (0.75 + h2 * 0.35) * shade;
+    // Never place foliage or litter on a bridge or the walked trail. A soft
+    // shoulder thins the plants before that hard boundary is reached.
+    if (bridge || road > .32) continue;
+    const clump = .5 + Math.sin(x * .047 + Math.cos(y * .026) * 2.1) * Math.cos(y * .039) * .5;
+    const patch = .5 + Math.sin(x * .014 + y * .011 + (map.seed % 97)) * .5;
+    const h3 = hash(ix - 539, iy + 173, map.seed), h4 = hash(ix + 181, iy + 683, map.seed);
     const rgb = surface.plant;
-    const height = 0.8 + surface.height * (clump * 0.62 + h * 0.38);
-    add(x + (h - 0.5) * 1.8, y, z + height, 1, 4.3 + height * 0.22,
-      h > 0.8 ? '╴' : h > 0.52 ? '╱' : h > 0.27 ? '│' : '╲', h,
-      rgb[0] * light, rgb[1] * light, rgb[2] * light, 0.92, height);
-    if (clump > 0.72 && h > 0.7 && surface.density > 0.3) add(x + 1, y - 1.4, z + height + 0.6, 1, 4.8,
-      h > 0.5 ? '╱' : '╲', h2, rgb[0] * light * 1.1, rgb[1] * light * 1.1, rgb[2] * light * 1.1, 0.85, height);
+    // At most one low layer per cell: moss/ferns in fertile patches, exposed
+    // pebbles, shells and fallen leaves in the gaps. It disappears at far LOD.
+    if (lod < 4 && h3 < flora.cover * detail.cover * (stone ? .38 : .55 + clump * .8)) {
+      const living = h4 < (stone ? .55 : .76);
+      const height = living ? (stone ? .45 + h * .5 : .7 + h * 1.8) : .35;
+      const light = shade * (living ? .72 + h4 * .3 : .72);
+      add(x, y, z + height, living ? 1 : 0, living ? 4.4 + h * 1.8 : 3.1 + h * 1.2,
+        pick(living ? flora.undergrowth : flora.litter, h2), h3,
+        (living ? rgb[0] : surface.accent[0]) * light,
+        (living ? rgb[1] : surface.accent[1]) * light,
+        (living ? rgb[2] : surface.accent[2]) * light, living ? .82 : .65, height);
+    }
+    // Rocky escarpments retain only the low moss above. Meadows get several
+    // blade heights per clump, with open corridors between the broad patches.
+    if (stone || h2 > surface.density * detail.density * (.48 + clump * .62 + patch * .18) * (1 - road * 2.4)) continue;
+    const px = x + (h - .5) * 1.8, py = y + (h4 - .5) * 1.6;
+    const plantElev = map.getElevation(px, py);
+    if (plantElev <= .015 || map.isOnBridge(px, py) || map.getRoadFactor(px, py) > .32) continue;
+    const plantZ = map.getTerrainZ(px, py, plantElev);
+    const light = (.76 + h3 * .34 + patch * .10) * shade;
+    const height = 1.1 + surface.height * (.43 + clump * .43 + h * .23);
+    const size = 4.8 + height * .44;
+    add(px, py, plantZ + height, 1, size, pick(flora.blades, h4), h,
+      rgb[0] * light, rgb[1] * light, rgb[2] * light, .94, height);
+    // The final slot is a seed head/flower or a companion blade. Both use the
+    // same validated root, so wind and contact bending remain a coherent tuft.
+    if (lod < 4 && h4 > 1 - surface.scatter * (1 + clump * 1.8) * detail.density) {
+      const flowerHeight = height + .7;
+      add(px, py, plantZ + flowerHeight, 1, 3.5 + h3 * 1.7, pick(surface.accents, h3), h,
+        surface.accent[0] * shade, surface.accent[1] * shade, surface.accent[2] * shade, .9, flowerHeight);
+    } else if (lod === 1 && h3 < flora.tufts * detail.tufts * (.3 + clump * .75)) {
+      const bladeHeight = height * (.54 + h4 * .26);
+      add(px, py, plantZ + bladeHeight, 1, size * .84, h4 < .5 ? '╲' : '╱', h,
+        rgb[0] * light * .78, rgb[1] * light * .86, rgb[2] * light * .79, .87, bladeHeight);
+    }
   }
   return new Float32Array(cells);
 }
@@ -93,7 +153,8 @@ export class TerrainField {
     this.visible = []; this.count = 0;
   }
 
-  prepare(cam, dispose = () => {}) {
+  prepare(cam, dispose = () => {}, quality = 'high') {
+    quality = qualityName(quality);
     const lod = cam.zoom < .75 ? 4 : cam.zoom < 1.15 ? 2 : 1;
     const halfX = cam.vw / cam.zoom * 0.5 + 10;
     // Raised terrain projects upward; include terrain south of the viewport.
@@ -103,10 +164,10 @@ export class TerrainField {
     for (let ty = Math.floor((cam.y - halfY) / TILE); ty <= Math.floor((cam.y + halfY) / TILE); ty++) {
       for (let tx = Math.floor((cam.x - halfX) / TILE); tx <= Math.floor((cam.x + halfX) / TILE); tx++) {
         if (Math.abs(tx * TILE) > HALF_WORLD + TILE || Math.abs(ty * TILE) > HALF_WORLD + TILE) continue;
-        const key = `${tx},${ty},${lod}`; needed.add(key);
+        const key = `${tx},${ty},${lod},${quality}`; needed.add(key);
         let tile = this.tiles.get(key);
         if (!tile) {
-          tile = { data: bakeTerrainTile(this.map, tx, ty, this.glyphIndex, lod), vao: null, vbo: null };
+          tile = { data: bakeTerrainTile(this.map, tx, ty, this.glyphIndex, lod, quality), vao: null, vbo: null };
           this.tiles.set(key, tile);
         }
         this.visible.push(tile); this.count += tile.data.length / STRIDE;
@@ -133,6 +194,7 @@ layout(location=1) in vec4 aWorld;
 layout(location=2) in vec4 aGlyph;
 layout(location=3) in vec4 aColor;
 uniform vec2 uViewport;
+uniform vec2 uWind;
 uniform vec3 uCamera;
 uniform float uTime, uDensity, uRain, uSplashGlyph;
 uniform vec2 uAtlasGrid;
@@ -149,13 +211,18 @@ void main() {
   vec4 color = aColor;
   float size = aGlyph.x, glyph = aGlyph.y;
   if (kind == 1.0) {
-    float wave = sin(world.x * .035 + world.y * .021 + uTime * 1.6);
-    world.x += wave * (0.45 + aGlyph.w * .19);
+    float windSpeed = length(uWind);
+    vec2 windDirection = windSpeed > .01 ? uWind / windSpeed : vec2(.96, .28);
+    float gust = .55 + .45 * sin(world.x * .009 - world.y * .014 + uTime * .72);
+    float wave = sin(dot(world.xy, vec2(.035, .021)) + uTime * (1.35 + min(1.2, windSpeed * .025)));
+    float bend = wave * (.32 + min(1.8, windSpeed * .035) * gust) * (.45 + aGlyph.w * .16);
+    world.xy += windDirection * bend;
+    world.z -= abs(bend) * .13;
     vec2 delta = world.xy - uHero.xy;
     float contact = max(0., 1. - length(delta) / max(1., uHero.z));
     world.x += sign(delta.x) * contact * 5.;
     world.z -= contact * aGlyph.w * .85;
-    color.rgb *= 0.85 + 0.15 * wave;
+    color.rgb *= .91 + .09 * wave;
     if (h > uDensity) color.a = 0.;
   } else if (kind == 2.0) {
     float ripples = sin(world.y * .21 + world.x * .075 - uTime * 2.4);
@@ -191,8 +258,14 @@ void main() {
     world.x += heatWave * hotStone * .32 * uFxQuality;
     color.rgb += vec3(.035, .009, .001) * hotStone * (.5 + heatWave * .5);
   }
+  if (kind == 0.0) {
+    float wet = clamp(uRain, 0., 1.);
+    color.rgb *= mix(vec3(1.), vec3(.67, .74, .80), wet * .7);
+    float glint = pow(max(0., sin(world.x * .43 + world.y * .71 + uTime * .8)), 28.);
+    color.rgb += vec3(.11, .15, .18) * glint * wet * step(.87, h);
+  }
   float impact = step(.975, fract(h * 71. + floor(uTime * 9.) * .618)) * uRain;
-  if (impact > .5) { glyph = uSplashGlyph; color.rgb = vec3(.42,.54,.58); size *= .65; }
+  if (kind != 1.0 && impact > .5) { glyph = uSplashGlyph; color.rgb = vec3(.42,.54,.58); size *= .65; }
   float warm = pow(max(0., 1.-length(world.xy-uHero.xy)/100.),2.);
   color.rgb += vec3(.055,.033,.008)*warm;
   vec2 screen = vec2((world.x-uCamera.x), (world.y-uCamera.y)*.62-world.z*.92)*uCamera.z+uViewport*.5;

@@ -1182,23 +1182,26 @@ export function renderCraftPreviewScene(renderer, width, height, yawAngle, zoomS
   renderer.beginFrame();
   const mat = build.computed.armorMaterial || { hex: '#86909c', trim: '#f1f5f9', swordFx: 'steel', halo: false };
   const cx = width * 0.5;
-  const focus = { Helm: -23, Shoulders: -16, Chest: -13, Gloves: -11, Legs: -5, Boots: 0 }[build.craftFocusSlot];
+  const focus = { Helm: -37.5, Shoulders: -31, Chest: -26.2, Gloves: -23.9, Legs: -11.4, Boots: -1.3 }[build.craftFocusSlot];
+  const focusDivisor = { Helm: 23, Shoulders: 24, Chest: 28, Gloves: 24, Legs: 38, Boots: 23 }[build.craftFocusSlot];
   const focused = focus !== undefined;
-  const cy = height * (focused ? .5 : .86);
+  const cy = height * .5;
+  const centerY = focused ? focus : -24.2;
   const gScale = zoomScale;
-  const scalePx = zoomScale * height / (focused ? 23 : 52);
+  const scalePx = zoomScale * height / (focused ? focusDivisor : 79);
 
   // Render genuine 360° 3D Knight model rotating smoothly on yawAngle!
   emitPureAscii3DSprite({
     renderer,
     toScreenX: (wx) => cx + wx * scalePx,
-    toScreenY: (wy) => cy + (wy - (focus || 0)) * scalePx,
+    toScreenY: (wy) => cy + (wy - centerY) * scalePx,
     worldX: 0,
     worldY: 0,
     worldZ: 0,
-    cols: 68,
-    rows: 68,
-    worldSpan: focused ? 28 : 72,
+    cols: focused ? 68 : 92,
+    rows: focused ? 68 : 82,
+    worldSpan: focused ? 28 : 80,
+    surfaceDetail: 1,
     cellScreenSize: 4.4 * (width / 420) * (zoomScale / 1.4),
     alphaMult: 0.99,
     rimColor: mat.halo ? [1.0, 0.72, 0.28] : [0.75, 0.88, 1.0],

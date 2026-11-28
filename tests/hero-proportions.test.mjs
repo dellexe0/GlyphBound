@@ -25,15 +25,19 @@ test('new knight and stallion silhouettes fit their frames through gallop, sword
         buildHeroKnight3D(buf, { ...mode, headingYaw: yaw, isMoving: true, gaitPhase: pose * Math.PI * 2,
           gallopBlend: 1, turnLean: mirror ? -1 : 1, slashProgress: pose, elapsed: 1.4 });
         const minY = -span * (mirror ? .24 : .72);
-        let occupied = 0, clipped = 0;
+        let occupied = 0, clipped = 0, detailed = 0;
         for (let i = 0; i < buf.len; i++) if (buf.depth[i] < 1e8) {
           occupied++;
+          if (buf.surfaceStyle[i] === 1) detailed++;
           const x = buf.originX + (i % buf.cols + .5) * buf.stepX;
           const y = buf.originY + (Math.floor(i / buf.cols) + .5) * buf.stepY;
           if (Math.abs(x) > span / 2 || y < minY || y > minY + span) clipped++;
-          for (const channel of ['wz', 'ar', 'ag', 'ab']) assert.ok(Number.isFinite(buf[channel][i]));
+          for (const channel of ['wx', 'wy', 'wz', 'nx', 'ny', 'nz', 'ar', 'ag', 'ab', 'em', 'sz']) assert.ok(Number.isFinite(buf[channel][i]), `${mode.name} has invalid ${channel}`);
+          assert.ok(Math.abs(Math.hypot(buf.nx[i], buf.ny[i], buf.nz[i]) - 1) < .001, 'invalid surface normal affects directional lighting');
         }
         assert.ok(occupied > 25, `${mode.name} is empty`);
+        if (!mode.showRiderBody) assert.equal(detailed, 0, 'the horse received rider-only materials');
+        else assert.ok(detailed > 10, 'armor details disappeared during animation or rotation');
         assert.equal(clipped, 0, `${mode.name} clips: yaw=${yaw}, pose=${pose}, reflection=${mirror}`);
       }
     }

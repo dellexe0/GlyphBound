@@ -73,7 +73,7 @@ test('new scenery rasterizes finite occupied surfaces in its actual render bound
   }
 });
 
-test('biomes have distinct ground, meaningful sparse vegetation, and bounded tile budgets', () => {
+test('biomes have distinct ground, layered vegetation, and bounded tile budgets', () => {
   const biomes = ['waterfall_glade', 'darkwood', 'elderwood_ridge', 'spider_hollow', 'mire_harbor',
     'crimson_crag', 'sunken_bastion', 'sunken_crypt', 'high_ground', 'ashen_peak', 'pale_citadel', 'obelisk_sanctum'];
   const groundColors = new Set(), populations = {};
@@ -87,11 +87,11 @@ test('biomes have distinct ground, meaningful sparse vegetation, and bounded til
     for (let i = 0; i < data.length; i += 12) {
       assert.ok(data.subarray(i, i + 12).every(Number.isFinite));
       assert.ok(data[i + 5] > 0 && data[i + 5] < CHARSET.length, `${biome} glyph`);
-      if (data[i + 3] === 1) { plants++; assert.ok(data[i + 7] <= 5, `${biome} grass height`); }
+      if (data[i + 3] === 1) { plants++; assert.ok(data[i + 7] <= 12, `${biome} grass height`); }
       else if (data[i + 2] === 0) ground++;
     }
     assert.equal(ground, 600, `${biome} has continuous ground samples`);
-    assert.ok(data.length / 12 < 1200, `${biome} must stay below two instances per cell`);
+    assert.ok(data.length / 12 <= 2400, `${biome} must stay within four layers per cell`);
     const lod = bakeTerrainTile(map, 0, 0, ch => CHARSET.indexOf(ch), 4);
     assert.ok(lod.length < data.length / 8, `${biome} LOD reduces work`);
     populations[biome] = plants;
@@ -101,5 +101,5 @@ test('biomes have distinct ground, meaningful sparse vegetation, and bounded til
   assert.equal(groundColors.size, biomes.length, 'every region needs its own visible floor palette');
   assert.ok(populations.waterfall_glade > populations.darkwood);
   assert.ok(populations.darkwood > populations.sunken_crypt * 2);
-  assert.ok(populations.pale_citadel < 80 && populations.ashen_peak < 90);
+  assert.ok(populations.pale_citadel < 110 && populations.ashen_peak < 90);
 });

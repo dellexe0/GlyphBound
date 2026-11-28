@@ -10,6 +10,8 @@ import { WorldRenderQueue } from '../engine/WorldRenderQueue.js';
 import { HorseNavigator, canHorseStand, canHorseTraverse, findDismountPosition } from './HorseNavigation.js';
 import { configureBoss, getBossCombatProfile, advanceBossPhase, bossSpecialCooldown, bossAttackWindup, createBossSpecialEffects, distanceToSegment } from './BossCombat.js';
 import { WORLD_SIZE, createRng } from './WorldSketchMap.js';
+import { WeatherSystem } from './WeatherSystem.js';
+import { emitAmbientLife } from './AmbientLife.js';
 import { WORLD_TILT_Y, LIFT_Z } from '../engine/Ascii3DRasterizer.js';
 import {
   ArpgBuild,
@@ -160,24 +162,16 @@ export class WorldEngine {
     }
     this.rippleSpawnAccum = 0;
 
-    // Dynamic Multi-Layer Weather: Clear Night / Torrential Thunderstorm / Crimson Ash-Tempest
+    // Weather owns a separate RNG so a thunderstorm never changes loot/combat rolls.
+    // Preserve the old initialization draws: existing seeds keep their scenery and encounters.
+    for (let i = 0; i < 260 * 3; i++) this.rng();
+    this.weatherSystem = new WeatherSystem(worldMap);
     this.weatherMode = 'clear';
     this.rainEnabled = false;
     this.lightningFlash = 0;
-    this.lightningTimer = 3.2;
-    this.lightningBolts = [];
-    this.rainDrops = [];
-    for (let i = 0; i < 260; i++) {
-      const layer = i % 3;
-      this.rainDrops.push({
-        ox: (this.rng() - 0.5) * 1100,
-        oy: (this.rng() - 0.5) * 760,
-        speed: (layer === 2 ? 640 : layer === 1 ? 500 : 380) + this.rng() * 140,
-        layer,
-        splashAge: 0,
-        splashing: false
-      });
-    }
+    this.lightningTimer = this.weatherSystem.lightningTimer;
+    this.lightningBolts = this.weatherSystem.bolts;
+    this.rainDrops = this.weatherSystem.particles;
 
     // Destructible structures, debris, reactive grass wakes, boss attacks & Spiderwebs
     this.cobwebs = [];
@@ -1253,18 +1247,18 @@ export class WorldEngine {
   }
 
   setWeatherMode(mode) {
-    this.weatherMode = mode === 'storm' || mode === 'ashstorm' ? mode : 'clear';
+    this.weatherMode = this.weatherSystem.setMode(mode);
     this.rainEnabled = this.weatherMode !== 'clear';
-    if (this.rainEnabled && this.lightningTimer > 2.2) this.lightningTimer = 1.4;
+    this.lightningTimer = this.weatherSystem.lightningTimer;
   }
 
   toggleRainStorm() {
     const order = ['clear', 'storm', 'ashstorm'];
     const next = order[(order.indexOf(this.weatherMode || (this.rainEnabled ? 'storm' : 'clear')) + 1) % order.length];
     this.setWeatherMode(next);
-    if (next === 'storm') return 'Weather: [TORRENTIAL THUNDERSTORM] — Forked lightning & heavy rain!';
+    if (next === 'storm') return 'Weather: [STORM FRONT] — Local rain or snow, gusts and grounded lightning.';
     if (next === 'ashstorm') return 'Weather: [CRIMSON ASH-TEMPEST] — Swirling embers & blood lightning!';
-    return 'Weather: [MOONLIT CLEAR SKY].';
+    return 'Weather: [CLEAR FRONT] — The sky is clearing; local weather will keep evolving.';
   }
 
   _shatterDestructible(d, hitDirX, hitDirY, res) {
@@ -1847,58 +1841,14 @@ export class WorldEngine {
       if (this.floatingTexts[i].age >= this.floatingTexts[i].life) this.floatingTexts.splice(i, 1);
     }
 
-    // Multi-Layer Thunderstorm / Crimson Ash-Tempest + Forked Lightning Bolts!
-    if (this.rainEnabled) {
-      if (this.lightningFlash > 0) this.lightningFlash = Math.max(0, this.lightningFlash - dt * 2.8);
-      for (let i = this.lightningBolts.length - 1; i >= 0; i--) {
-        this.lightningBolts[i].age += dt;
-        if (this.lightningBolts[i].age >= this.lightningBolts[i].life) this.lightningBolts.splice(i, 1);
-      }
-      this.lightningTimer -= dt;
-      if (this.lightningTimer <= 0) {
-        this.lightningFlash = 1.0;
-        this.lightningTimer = 4.2 + this.rng() * 5.8;
-        this.shakeIntensity = Math.max(this.shakeIntensity, 4.2);
-        const bx0 = (this.rng() - 0.5) * 640;
-        const pts = [];
-        let cx = bx0;
-        let cy = -360;
-        for (let s = 0; s < 14; s++) {
-          const nx = cx + (this.rng() - 0.5) * 44;
-          const ny = cy + 36 + this.rng() * 14;
-          pts.push({ x1: cx, y1: cy, x2: nx, y2: ny, isFork: false });
-          if (s >= 2 && s <= 10 && this.rng() < 0.45) {
-            const fx = nx + (this.rng() > 0.5 ? 1 : -1) * (28 + this.rng() * 38);
-            const fy = ny + 32 + this.rng() * 24;
-            pts.push({ x1: nx, y1: ny, x2: fx, y2: fy, isFork: true });
-          }
-          cx = nx;
-          cy = ny;
-        }
-        this.lightningBolts.push({ pts, age: 0, life: 0.34, crimson: this.weatherMode === 'ashstorm' });
-      }
-      const isAsh = this.weatherMode === 'ashstorm';
-      for (const rd of this.rainDrops) {
-        if (rd.splashing) {
-          rd.splashAge += dt;
-          if (rd.splashAge > 0.34) {
-            rd.splashing = false;
-            rd.ox = (this.rng() - 0.5) * 1100;
-            rd.oy = -380 - this.rng() * 140;
-          }
-        } else {
-          rd.ox -= rd.speed * (isAsh ? 0.58 : 0.30) * dt;
-          rd.oy += rd.speed * (isAsh ? 0.42 : 1.0) * dt;
-          if (rd.ox < -580) rd.ox += 1160;
-          if (rd.oy > 360) {
-            rd.splashing = true;
-            rd.splashAge = 0;
-          }
-        }
-      }
-    } else {
-      this.lightningFlash = 0;
-      this.lightningBolts.length = 0;
+    const weatherStrike = this.weatherSystem.update(dt, { x: this.x, y: this.y, camera: this.renderCamera });
+    this.lightningFlash = this.weatherSystem.flash;
+    this.lightningTimer = this.weatherSystem.lightningTimer;
+    const weather = this.weatherSystem.state;
+    this.rainEnabled = weather.rain + weather.snow + weather.ash + weather.dust > .08;
+    if (weatherStrike) {
+      const distance = Math.hypot(weatherStrike.impact.x - this.x, weatherStrike.impact.y - this.y);
+      this.shakeIntensity = Math.max(this.shakeIntensity, Math.max(0, 2.3 - distance / 240));
     }
 
     for (let i = this.debris.length - 1; i >= 0; i--) {
@@ -2331,8 +2281,10 @@ export class WorldEngine {
     renderer.sceneTime = elapsed;
     renderer.damageTint = Math.max(0, 0.30 - this.hp / this.build.computed.maxHp) * 1.8;
     renderer.lightning = this.lightningFlash;
+    renderer.setAtmosphere?.(this.weatherSystem.atmosphere());
     if (renderer.setLights) {
       const lights = [{ x: toScreenX(lp.x), y: toScreenY(lp.y, lp.z || 22), radius: 190 * cam.zoom, color: [1, 0.58, 0.22], strength: 0.7 }];
+      lights.push(...this.weatherSystem.getLights(toScreenX, toScreenY, cam.zoom));
       for (const cf of this.campfires) {
         if (cf.x < minX - 200 || cf.x > maxX + 200 || cf.y < minY - 200 || cf.y > maxY + 200) continue;
         lights.push({ x: toScreenX(cf.x), y: toScreenY(cf.y, this.worldMap.getTerrainZ(cf.x, cf.y)), radius: 230 * cam.zoom, color: [1, 0.38, 0.09], strength: 0.9 + Math.sin(elapsed * 7 + cf.x) * 0.08 });
@@ -2377,7 +2329,8 @@ export class WorldEngine {
       shadowCasters.push({ x: e.x + 10, y: e.y + 12, rx: e.kind === 'spider_boss' || e.kind === 'golem_boss' ? 40 : e.isBoss ? 32 : 15, ry: e.kind === 'spider_boss' || e.kind === 'golem_boss' ? 24 : e.isBoss ? 16 : 8 });
     }
 
-    renderer.setTerrain?.(this.worldMap, cam, elapsed, { x: this.x, y: this.y, radius: this.isMounted ? 25 : 17, rain: this.weatherMode === 'storm' ? 1 : 0 }, shadowCasters);
+    renderer.setTerrain?.(this.worldMap, cam, elapsed, { x: this.x, y: this.y, radius: this.isMounted ? 25 : 17, rain: this.weatherSystem.state.rain }, shadowCasters);
+    this.weatherSystem.drawGround(renderer, { toScreenX, toScreenY, gScale, quality: this.quality, queue: worldQueue });
 
     // Physical Grass Collision Crushers (Download(4).mp4: parted & trampled radially around feet/hooves/bosses!)
     const grassCrushers = [{ x: this.x, y: this.y + 6, r: this.isMounted ? 26 : 17 }];
@@ -2746,6 +2699,7 @@ export class WorldEngine {
         rows: g.rows,
         worldSpan: horseFrame.span,
         cellScreenSize: g.cellScreenSize,
+        surfaceDetail: this.isMounted ? .75 : 0,
         alphaMult: 0.78,
         isReflection: true,
         mirrorClipCheck: (rx, ry) => this.worldMap.isRenderWater(rx, ry),
@@ -2784,6 +2738,7 @@ export class WorldEngine {
         rows: g.rows,
         worldSpan: footFrame.span,
         cellScreenSize: g.cellScreenSize,
+        surfaceDetail: .75,
         alphaMult: 0.78,
         isReflection: true,
         mirrorClipCheck: (rx, ry) => this.worldMap.isRenderWater(rx, ry),
@@ -3515,6 +3470,7 @@ export class WorldEngine {
       worldZ: horseZ,
       worldTiltY: WORLD_TILT_Y,
       cacheKey: 'local_mount',
+      surfaceDetail: this.isMounted ? 1 : 0,
       cols: mountGrid.cols,
       rows: mountGrid.rows,
       worldSpan: horseFrame.span,
@@ -3555,6 +3511,7 @@ export class WorldEngine {
         worldZ: heroZ,
         worldTiltY: WORLD_TILT_Y,
         cacheKey: 'local_rider',
+        surfaceDetail: 1,
         cols: footGrid.cols,
         rows: footGrid.rows,
         worldSpan: footFrame.span,
@@ -3586,6 +3543,10 @@ export class WorldEngine {
       worldQueue.label(toScreenX(this.horseX), toScreenY(this.horseY, horseZ + horseFrame.tagZ + Math.sin(elapsed * 3) * 2), 9 * gScale, '[H]', 0.45, 0.96, 1.0, 0.95, true);
     }
 
+    emitAmbientLife({ renderer, map: this.worldMap, cam, elapsed,
+      weather: this.weatherSystem.state, quality: this.quality, queue: worldQueue,
+      toScreenX, toScreenY, gScale });
+    this.weatherSystem.drawScene(renderer, { cam, toScreenX, toScreenY, gScale, quality: this.quality, queue: worldQueue });
     worldQueue.flush(renderer);
 
     if (this.guardShield > 0) {
@@ -3615,16 +3576,6 @@ export class WorldEngine {
           (1 - p) * 0.95,
           true
         );
-      }
-    }
-
-    for (const m of this.ambientMotifs) {
-      if (m.x < minX - 30 || m.x > maxX + 30 || m.y < minY - 30 || m.y > maxY + 30) continue;
-      if (m.autumn) {
-        renderer.drawGlyph(toScreenX(m.x), toScreenY(m.y), 7.5 * gScale, m.ch, 0.98, 0.44, 0.14, 0.84, true);
-      } else {
-        const tw = 0.35 + 0.55 * Math.max(0, Math.sin(elapsed * 2 + m.phase));
-        renderer.drawGlyph(toScreenX(m.x), toScreenY(m.y), 6.5 * gScale, m.ch, 0.65, 0.95, 0.72, tw, true);
       }
     }
 
@@ -3695,81 +3646,7 @@ export class WorldEngine {
       renderer.drawText(toScreenX(ft.x), toScreenY(ft.y), ft.size * (cam.zoom / 1.38), ft.text, ft.r, ft.g, ft.b, a, true);
     }
 
-    // 13. Multi-Layer Rainstorm / Crimson Ash-Tempest Streaks, Wind Mist & Forked Lightning!
-    if (this.rainEnabled) {
-      const isAsh = this.weatherMode === 'ashstorm';
-      const zMul = cam.zoom / 1.38;
-      for (const rd of this.rainDrops) {
-        const sx = cam.vw * 0.5 + rd.ox * cam.zoom;
-        const sy = cam.vh * 0.5 + rd.oy * cam.zoom;
-        if (rd.splashing) {
-          const spA = 1 - rd.splashAge / 0.34;
-          const glyph = isAsh ? (rd.splashAge < 0.16 ? '✦' : '*') : rd.splashAge < 0.14 ? 'o' : '(o)';
-          renderer.drawText(
-            sx,
-            sy,
-            (isAsh ? 3.5 : 3) * gScale,
-            glyph,
-            isAsh ? 1.0 : 0.72,
-            isAsh ? 0.45 : 0.88,
-            isAsh ? 0.16 : 1.0,
-            spA * 0.72,
-            isAsh
-          );
-        } else {
-          const lScale = rd.layer === 2 ? 1.28 : rd.layer === 1 ? 1.0 : 0.76;
-          const chR = isAsh ? (rd.layer === 2 ? '*' : '.') : '/';
-          renderer.drawGlyph(
-            sx,
-            sy,
-            (isAsh ? 3.2 : 5.2) * lScale * zMul,
-            chR,
-            isAsh ? 1.0 : 0.72 + this.lightningFlash * 0.28,
-            isAsh ? 0.38 + rd.layer * 0.14 : 0.86 + this.lightningFlash * 0.14,
-            isAsh ? 0.16 : 1.0,
-            (0.28 + rd.layer * 0.14 + this.lightningFlash * 0.25),
-            isAsh && rd.layer === 2
-          );
-        }
-      }
-
-      // Sweeping Wind Mist Ribbons across ground
-      for (let m = 0; m < 18; m++) {
-        const mx = ((m * 190 - elapsed * (isAsh ? 210 : 280)) % (cam.vw + 240));
-        const sx = mx < -120 ? mx + cam.vw + 240 : mx;
-        const sy = ((m * 97 + elapsed * 45) % cam.vh);
-        renderer.drawText(
-          sx,
-          sy,
-          10.5 * zMul,
-          isAsh ? '~*·' : '≈~·',
-          isAsh ? 0.92 : 0.64,
-          isAsh ? 0.36 : 0.82,
-          isAsh ? 0.18 : 0.96,
-          0.22 + this.lightningFlash * 0.24,
-          false
-        );
-      }
-
-      // Jagged Forked Sky Lightning Bolts
-      for (const bolt of this.lightningBolts) {
-        const bA = 1 - bolt.age / bolt.life;
-        const cr = bolt.crimson ? 1.0 : 0.78;
-        const cg = bolt.crimson ? 0.44 : 0.95;
-        const cb = bolt.crimson ? 0.22 : 1.0;
-        for (const seg of bolt.pts) {
-          const steps = seg.isFork ? 4 : 6;
-          for (let st = 0; st <= steps; st++) {
-            const t = st / steps;
-            const sx = cam.vw * 0.5 + lerp(seg.x1, seg.x2, t) * cam.zoom;
-            const sy = cam.vh * 0.5 + lerp(seg.y1, seg.y2, t) * cam.zoom;
-            const dx = seg.x2 - seg.x1;
-            const chB = st === steps && !seg.isFork ? '✦' : Math.abs(dx) < 8 ? '|' : dx > 0 ? '\\' : '/';
-            renderer.drawGlyph(sx, sy, (seg.isFork ? 10 : 14) * zMul, chB, cr, cg, cb, bA * (seg.isFork ? 0.72 : 0.98), true);
-          }
-        }
-      }
-    }
+    this.weatherSystem.drawSky(renderer, { cam, toScreenX, toScreenY, gScale });
   }
 
   _emitReflectedMoonAndClouds(renderer, minX, maxX, minY, maxY, toScreenX, toScreenY, gScale, elapsed, camZoom = 1.38) {

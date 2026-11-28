@@ -66,3 +66,18 @@ test('sunlight profiles are configurable, finite and disabled underground', () =
   clear.sunColor[0] = 0;
   assert.equal(resolveAtmosphere({ biome: 'waterfall_glade' }).sunColor[0], 1);
 });
+
+test('weather fog and wind overrides preserve smooth finite climate transitions', () => {
+  const source = [.11, .19, .23];
+  const a = resolveAtmosphere({ biome: 'darkwood', fog: source, windX: -24, windY: 13 });
+  assert.deepEqual(a.fog, source);
+  assert.notEqual(a.fog, source);
+  assert.equal(a.windX, -24); assert.equal(a.windY, 13);
+  source[0] = 1;
+  assert.equal(a.fog[0], .11);
+  const b = resolveAtmosphere({ biome: 'darkwood', fog: [NaN, -7, Infinity], windX: NaN, windY: 600 });
+  assert.deepEqual(b.fog, [.045, 0, .13]);
+  assert.equal(b.windX, 5); assert.equal(b.windY, 90);
+  const midway = resolveAtmosphere({fog:[.10,.15,.20]});
+  assert.deepEqual(midway.fog, [.10,.15,.20]);
+});

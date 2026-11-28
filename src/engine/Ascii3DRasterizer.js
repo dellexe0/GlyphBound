@@ -36,6 +36,22 @@ function hash3(x, y, z) {
   return n - Math.floor(n);
 }
 
+// Fine character surfaces use a compact material alphabet and fixed coverage.
+// This is selected per material, never globally for all metal, cloth or fur:
+// sparse sparkles / random size jumps make a small armored body look detached.
+function compactSurfaceGlyph(type, lit, spec, col, row) {
+  if (type === 9) return lit < .44 ? '∷' : ((col + (row & 1)) & 1) ? '⠶' : '⊙';
+  if (type === 4) return lit < .48 ? '╱' : lit < .75 ? '⌁' : '∷';
+  if (type === 1) return lit < .46 ? '∷' : ((col + row) & 1) ? '╱' : '╲';
+  if (type === 6) return lit < .48 ? '∷' : lit < .72 ? '◦' : lit < .91 ? '▱' : '◆';
+  const ramp = '∷≡⠶▱▰%';
+  return ramp[Math.min(ramp.length - 1, Math.floor(clamp(lit + spec * .05, 0, .999) * ramp.length))];
+}
+
+function compactSurfaceScale(sizeBias, isSil) {
+  return clamp(sizeBias || 1, .94, 1.06) * (isSil ? .98 : 1.04);
+}
+
 function surfaceRuns(buffer) {
   const runs = [];
   for (let y = 0; y < buffer.rows; y++) {
@@ -121,6 +137,7 @@ export class Ascii3DBuffer {
       this.wz = new Float32Array(len);
       this.noise = new Float32Array(len);
       this.sz = new Float32Array(len);
+      this.surfaceStyle = new Uint8Array(len);
     }
     this.cols = cols;
     this.rows = rows;
@@ -138,6 +155,7 @@ export class Ascii3DBuffer {
     this.depth.fill(1e9, 0, len);
     this.mat.fill(0, 0, len);
     this.sz.fill(1.0, 0, len);
+    this.surfaceStyle.fill(0, 0, len);
   }
 
   _mz(z) {
@@ -177,6 +195,7 @@ export class Ascii3DBuffer {
     this.mat[idx] = mat.typeId || 1;
     this.noise[idx] = nJitter;
     this.sz[idx] = mat.sizeBias || 1.0;
+    this.surfaceStyle[idx] = mat.surfaceStyle || 0;
   }
 
   /**
@@ -812,6 +831,8 @@ export class Ascii3DBuffer {
           else if (Math.abs(gy) > Math.abs(gx)) ch = lit > 0.58 ? '═' : '─';
           else if (gx !== 0 && gy !== 0) ch = gx * gy > 0 ? '╱' : '╲';
           else ch = '◦';
+        } else if (this.surfaceStyle[idx] === 1) {
+          ch = compactSurfaceGlyph(matType, lit, spec, px, py);
         } else if (matType === 9) {
           const link = (px + (py & 1)) & 1;
           ch = lit < .38 ? '∷' : lit < .64 ? (link ? '◦' : '∘') : (link ? '⠶' : '⊙');
@@ -879,7 +900,11 @@ export class Ascii3DBuffer {
         }
 
         let drawSize = cellScreenSize;
-        if (enableMultiSize && !isRefl) {
+        if (this.surfaceStyle[idx] === 1) {
+          // Keep adjacent armor samples touching and above the renderer cutoff;
+          // bright sword edges no longer become oversized disconnected stars.
+          drawSize = Math.max(.86, cellScreenSize * compactSurfaceScale(this.sz[idx], isSil));
+        } else if (enableMultiSize && !isRefl) {
           const hSize = hash3(Math.round(worldHitX * 0.7), Math.round(worldHitY * 0.7), Math.round(worldHitZ * 0.7));
           let sMult = (this.sz[idx] || 1.0) * lerp(0.84, 1.18, hSize);
           if (isSil || isNormalCrease) sMult *= 0.74;
@@ -992,6 +1017,8 @@ export class Ascii3DBuffer {
           else if (Math.abs(gy) > Math.abs(gx)) ch = lit > 0.58 ? '═' : '─';
           else if (gx !== 0 && gy !== 0) ch = gx * gy > 0 ? '╱' : '╲';
           else ch = '◦';
+        } else if (this.surfaceStyle[idx] === 1) {
+          ch = compactSurfaceGlyph(matType, lit, spec, px, py);
         } else if (matType === 5) {
           const leafRamp = '·∙\';:❧♧☘♣';
           const ci = Math.min(leafRamp.length - 1, Math.max(0, Math.floor(lit * leafRamp.length)));
@@ -1025,7 +1052,8 @@ export class Ascii3DBuffer {
         }
 
         const hSize = hash3(Math.round(worldHitX * 0.7), Math.round(worldHitY * 0.7), Math.round(worldHitZ * 0.7));
-        const multiS = lerp(0.84, 1.18, hSize) * (isSil ? 0.84 : emissive > 0.5 ? 1.28 : lit > 0.60 ? 1.14 : 0.90);
+        const multiS = this.surfaceStyle[idx] === 1 ? compactSurfaceScale(this.sz[idx], isSil)
+          : lerp(0.84, 1.18, hSize) * (isSil ? 0.84 : emissive > 0.5 ? 1.28 : lit > 0.60 ? 1.14 : 0.90);
 
         cells.push({
           py,
@@ -1045,6 +1073,7 @@ export class Ascii3DBuffer {
           b: baseB,
           isSil,
           sMult: multiS,
+          surfaceStyle: this.surfaceStyle[idx],
           glow: emissive > 0.65
         });
       }
@@ -1116,7 +1145,7 @@ export function flushBakedStaticCells(
         anchorY + (c.ly - (worldTiltY === 1.0 ? zLiftAnchor : 0)) / worldTiltY,
         worldTiltY === 1.0 ? 0 : anchorZ
       ),
-      cellScreenSize * (c.sMult || 1.0),
+      c.surfaceStyle === 1 ? Math.max(.86, cellScreenSize * c.sMult) : cellScreenSize * (c.sMult || 1.0),
       c.ch,
       clamp(fogColor ? lerp(rOut, fogColor[0], fogAmt) : rOut, 0, 1),
       clamp(fogColor ? lerp(gOut, fogColor[1], fogAmt) : gOut, 0, 1),

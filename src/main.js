@@ -246,7 +246,7 @@ let dialogueIdx = 0;
 let toastTimer = 0;
 
 let craftYaw = 0.25;
-let craftZoom = 1.15;
+let craftZoom = 1.4;
 let craftDragging = false;
 let craftLastX = 0;
 let craftPointerId = null;

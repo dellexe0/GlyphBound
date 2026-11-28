@@ -97,6 +97,7 @@ export function emitPureAscii3DSprite({
   elapsed = 0,
   glowMask = false,
   enableMultiSize = false,
+  surfaceDetail = 0,
   cacheKey = null,
   buildModel
 }) {
@@ -109,7 +110,17 @@ export function emitPureAscii3DSprite({
   // The previous oversized square cells merged limbs and armour into blobs.
   cols = Math.round(cols * 1.8);
   rows = Math.round(rows * 1.18);
-  cellScreenSize = worldSpan / cols * 1.92 * Math.abs(toScreenX(worldX + 1) - toScreenX(worldX));
+  const screenScale = Math.abs(toScreenX(worldX + 1) - toScreenX(worldX));
+  const detail = Number.isFinite(surfaceDetail) ? clamp(surfaceDetail, 0, 1) : 0;
+  if (detail > 0) {
+    // Extra sampling is explicit: a rider can use fine armor cells without making
+    // every horse, boss or distant NPC pay for the same resolution. Respect the
+    // renderer's subpixel glyph cutoff, including at low quality / distant zoom.
+    const pixelSpan = worldSpan * screenScale;
+    cols = Math.max(cols, Math.min(Math.round(cols * (1 + detail * .4)), Math.floor(pixelSpan * 1.92 / 1.02)));
+    rows = Math.max(rows, Math.min(Math.round(rows * (1 + detail * .7)), Math.floor(pixelSpan / .56)));
+  }
+  cellScreenSize = worldSpan / cols * 1.92 * screenScale;
   let buffer = sharedBuf;
   let needsBuild = true;
   if (cacheKey) {
@@ -315,6 +326,20 @@ export function buildHeroKnight3D(
   }
 
   if (showRiderBody) {
+    // Character materials carry their own compact, consistent glyph treatment.
+    // The horse uses several of the same colors, so never mutate shared mats or
+    // make a material family globally denser merely to improve the protagonist.
+    const riderMaterials = new Map();
+    const riderMaterial = material => {
+      if (!riderMaterials.has(material)) riderMaterials.set(material, { ...material, surfaceStyle: 1 });
+      return riderMaterials.get(material);
+    };
+    const riderBuf = {
+      addEllipsoid(x, y, z, rx, ry, rz, material, ...rest) { buf.addEllipsoid(x, y, z, rx, ry, rz, riderMaterial(material), ...rest); },
+      addBox(x, y, z, hx, hy, hz, material, ...rest) { buf.addBox(x, y, z, hx, hy, hz, riderMaterial(material), ...rest); },
+      addCapsule(ax, ay, az, bx, by, bz, ra, rb, material, ...rest) { buf.addCapsule(ax, ay, az, bx, by, bz, ra, rb, riderMaterial(material), ...rest); },
+      addTri(ax, ay, az, bx, by, bz, cx, cy, cz, material, ...rest) { buf.addTri(ax, ay, az, bx, by, bz, cx, cy, cz, riderMaterial(material), ...rest); }
+    };
     // Raised standing hips keep long legs and relaxed knees; mounted hips stay on the saddle.
     const pelvis = (mounted ? 34.2 : 20.2) + bob;
     const waist = pelvis + 2.7;
@@ -336,12 +361,23 @@ export function buildHeroKnight3D(
       const ankleX = mounted ? .9 : step;
       const ankleY = side * (mounted ? 7.15 : 3);
       const ankleZ = mounted ? pelvis - 14.2 : 2 + lift;
-      addBoneRot(buf, -.7, hipY, pelvis, kneeX, kneeY, kneeZ, 2.25, 1.8, links, yaw);
-      addBoneRot(buf, -.3, hipY, pelvis - 1, kneeX + .3, kneeY, kneeZ + 1.3, 1.85, 1.5, plate, yaw);
-      addEllipRot(buf, kneeX + .55, kneeY, kneeZ, 1.85, 1.7, 1.85, trim, yaw);
-      addBoneRot(buf, kneeX, kneeY, kneeZ - 1, ankleX, ankleY, ankleZ, 1.65, 1.15, steel, yaw);
-      addBoneRot(buf, kneeX + .6, kneeY, kneeZ - .9, ankleX + .6, ankleY, ankleZ + .7, .6, .45, plate, yaw);
-      addEllipRot(buf, ankleX + 1, ankleY, ankleZ - .8, 2.2, 1.28, .95, plate, yaw);
+      addBoneRot(riderBuf, -.7, hipY, pelvis, kneeX, kneeY, kneeZ, 2.25, 1.8, links, yaw);
+      addBoneRot(riderBuf, -.3, hipY, pelvis - 1, kneeX + .3, kneeY, kneeZ + 1.3, 1.85, 1.5, plate, yaw);
+      addEllipRot(riderBuf, kneeX + .55, kneeY, kneeZ, 1.85, 1.7, 1.85, trim, yaw);
+      addBoneRot(riderBuf, kneeX, kneeY, kneeZ - 1, ankleX, ankleY, ankleZ, 1.65, 1.15, steel, yaw);
+      addBoneRot(riderBuf, kneeX + .6, kneeY, kneeZ - .9, ankleX + .6, ankleY, ankleZ + .7, .6, .45, plate, yaw);
+      addEllipRot(riderBuf, ankleX + 1, ankleY, ankleZ - .8, 2.2, 1.28, .95, plate, yaw);
+      // Raised knee boss, fitted calf straps and three overlapping sabaton lames
+      // follow the existing animated joints rather than widening the long legs.
+      addEllipRot(riderBuf, kneeX + 1.86, kneeY, kneeZ + .15, .34, .74, .72, steel, yaw);
+      addBoneRot(riderBuf, kneeX + 1.1, kneeY - 1.2, kneeZ + .95, kneeX + 1.1, kneeY + 1.2, kneeZ + .95, .16, .16, plate, yaw);
+      for (const t of [.32, .68]) {
+        const sx = lerp(kneeX, ankleX, t), sy = lerp(kneeY, ankleY, t), sz = lerp(kneeZ - 1, ankleZ, t);
+        addBoxRot(riderBuf, sx + .1, sy, sz, 1.45 - t * .25, 1.53 - t * .32, .18, leather, yaw);
+        addBoxRot(riderBuf, sx + 1.48 - t * .25, sy, sz, .18, .34, .34, trim, yaw);
+      }
+      for (let lame = 0; lame < 3; lame++) addBoneRot(riderBuf, ankleX + .45 + lame * .72, ankleY - 1.12,
+        ankleZ - .05 - lame * .22, ankleX + .45 + lame * .72, ankleY + 1.12, ankleZ - .05 - lame * .22, .14, .14, trim, yaw);
     }
 
     // Torso weight rolls over the planted leg and leans into travel/turns.
@@ -357,10 +393,10 @@ export function buildHeroKnight3D(
         y + height * (sYaw * forwardLean + cYaw * sideLean), z];
     };
     const torsoBuf = {
-      addEllipsoid(x, y, z, ...rest) { buf.addEllipsoid(...shifted(x, y, z), ...rest); },
-      addBox(x, y, z, ...rest) { buf.addBox(...shifted(x, y, z), ...rest); },
-      addCapsule(ax, ay, az, bx, by, bz, ...rest) { buf.addCapsule(...shifted(ax, ay, az), ...shifted(bx, by, bz), ...rest); },
-      addTri(ax, ay, az, bx, by, bz, cx, cy, cz, ...rest) { buf.addTri(...shifted(ax, ay, az), ...shifted(bx, by, bz), ...shifted(cx, cy, cz), ...rest); }
+      addEllipsoid(x, y, z, ...rest) { riderBuf.addEllipsoid(...shifted(x, y, z), ...rest); },
+      addBox(x, y, z, ...rest) { riderBuf.addBox(...shifted(x, y, z), ...rest); },
+      addCapsule(ax, ay, az, bx, by, bz, ...rest) { riderBuf.addCapsule(...shifted(ax, ay, az), ...shifted(bx, by, bz), ...rest); },
+      addTri(ax, ay, az, bx, by, bz, cx, cy, cz, ...rest) { riderBuf.addTri(...shifted(ax, ay, az), ...shifted(bx, by, bz), ...shifted(cx, cy, cz), ...rest); }
     };
 
     // Thin folded cloth falls behind the body; no inflated cape capsules.
@@ -372,6 +408,11 @@ export function buildHeroKnight3D(
       addTriRot(torsoBuf, -3, 0, shoulder + .9, capeBack, side * 4.4 + flutter, capeBottom, capeBack - .65, flutter * .5, capeBottom + .5, capeBright, torsoYaw);
       addTriRot(torsoBuf, -3.1, side * 3.4, shoulder - .1, capeBack - .7, side * 3.2 + flutter * .75, capeBottom + .6, capeBack - .4, side * 4.4 + flutter, capeBottom, capeBright, torsoYaw);
       addBoneRot(torsoBuf, -2.8, side * 4.7, shoulder + .4, capeBack, side * 4.4 + flutter, capeBottom, .19, .19, gold, torsoYaw);
+      // Woven inset panels and a narrow stitched hem stay on the cape surface.
+      addTriRot(torsoBuf, -3.18, side * 1.1, shoulder - .5, capeBack - .78, side * 1.1 + flutter * .5, capeBottom + 1.4,
+        capeBack - .73, side * 2.2 + flutter * .65, capeBottom + 1.1, cloth, torsoYaw);
+      addBoneRot(torsoBuf, capeBack - .45, side * 4.1 + flutter, capeBottom + .55,
+        capeBack - .75, side * .35 + flutter * .5, capeBottom + .8, .12, .12, trim, torsoYaw);
     }
 
     // Tapered cuirass: broad upper chest, visibly narrow waist and independent tassets.
@@ -385,12 +426,47 @@ export function buildHeroKnight3D(
       addEllipRot(torsoBuf, -.2, side * 6.25, shoulder - .7, 2.55, 2.25, 1.95, plate, torsoYaw);
       addBoneRot(torsoBuf, .9, side * 7.25, shoulder -.3, -.8, side * 7.25, shoulder -.3, .3, .3, trim, torsoYaw);
       addEllipRot(torsoBuf, -.9, side * 4.55, shoulder + .1, .45, .45, .45, gold, torsoYaw);
+      // Shaped breast cups are restrained armor volumes, with a central ridge
+      // and raised rolled edges rather than an inflated single barrel of steel.
+      addEllipRot(torsoBuf, 2.15, side * 2.55, shoulder - 3.05, 1.8, 2.32, 2.25, plate, torsoYaw);
+      addBoneRot(torsoBuf, 3.98, side * .6, shoulder - 1.7, 3.98, side * 4.45, shoulder - 2.05, .14, .14, trim, torsoYaw);
+      addBoneRot(torsoBuf, 3.94, side * 4.5, shoulder - 2.1, 3.18, side * 2.35, waist + 1.3, .13, .13, steel, torsoYaw);
+      for (let lame = 0; lame < 3; lame++) {
+        const z = shoulder - .95 - lame * .6;
+        addEllipRot(torsoBuf, -.15, side * 6.25, z, 2.48 - lame * .15, 2.12 - lame * .06, .57, lame & 1 ? steel : plate, torsoYaw);
+        addBoneRot(torsoBuf, 1.84 - lame * .08, side * 5.35, z + .18, 1.84 - lame * .08, side * 7.6, z + .18, .13, .13, trim, torsoYaw);
+      }
+      for (const y of [5.4, 7.2]) addEllipRot(torsoBuf, 2.02, side * y, shoulder - 1.05, .18, .2, .2, gold, torsoYaw);
+      // Tasset plates and riveted hems remain separate above each long thigh.
+      for (let lame = 0; lame < 2; lame++) addBoxRot(torsoBuf, 1.76, side * 3.5, pelvis + .1 - lame * 1.1,
+        .22, 1.1, .39, lame ? steel : plate, torsoYaw, 0, 0, 0, side * .12);
+      addBoneRot(torsoBuf, 1.7, side * 2.55, pelvis - 2.65, 1.7, side * 4.45, pelvis - 2.65, .14, .14, trim, torsoYaw);
+      addEllipRot(torsoBuf, 1.96, side * 3.5, pelvis + .55, .18, .19, .19, gold, torsoYaw);
+    }
+    // Three articulated fauld lames bridge chest and belt, never the leg gap.
+    for (let lame = 0; lame < 3; lame++) {
+      const z = waist + .85 + lame * .85, width = 3.55 + lame * .28;
+      addBoxRot(torsoBuf, .45, 0, z, 2.48 + lame * .12, width, .35, lame & 1 ? steel : plate, torsoYaw);
+      addBoneRot(torsoBuf, 3.07 + lame * .12, -width + .15, z + .26, 3.07 + lame * .12, width - .15, z + .26, .12, .12, trim, torsoYaw);
     }
     addBoxRot(torsoBuf, .2, 0, waist - .25, 2.9, 3.72, .7, leather, torsoYaw);
     addBoxRot(torsoBuf, 3.25, 0, waist - .25, .4, .8, .75, gold, torsoYaw);
+    addBoxRot(torsoBuf, 3.7, 0, waist - .25, .12, .42, .4, steel, torsoYaw);
+    for (const side of [-1, 1]) {
+      addBoxRot(torsoBuf, 2.98, side * 2.35, waist - .2, .17, .25, .8, trim, torsoYaw);
+      addTriRot(torsoBuf, 2.3, side * 1.45, pelvis + 1.8, 2.3, 0, pelvis + 1.8,
+        2.3, side * .8, pelvis - 4.35, capeBright, torsoYaw);
+      addBoneRot(torsoBuf, 2.36, side * 1.42, pelvis + 1.4, 2.36, side * .8, pelvis - 4.35, .1, .1, trim, torsoYaw);
+    }
     addBoneRot(torsoBuf, 3.9, 0, waist + 1.8, 3.9, 0, shoulder - 1.9, .25, .25, trim, torsoYaw);
     addTriRot(torsoBuf, 3.95, -1.2, shoulder - 3.8, 3.95, 1.2, shoulder - 3.8, 3.95, 0, shoulder - 5.9, gold, torsoYaw);
+    // A carved signet has a dark enamel field and a small raised diamond.
+    addEllipRot(torsoBuf, 4.02, 0, shoulder - 3.8, .18, .91, 1.15, steel, torsoYaw);
+    addTriRot(torsoBuf, 4.24, 0, shoulder - 2.95, 4.24, -.56, shoulder - 3.85, 4.24, 0, shoulder - 4.65, trim, torsoYaw);
+    addTriRot(torsoBuf, 4.24, 0, shoulder - 2.95, 4.24, .56, shoulder - 3.85, 4.24, 0, shoulder - 4.65, gold, torsoYaw);
     addEllipRot(torsoBuf, 0, 0, shoulder + .8, 2.1, 2.5, 1.1, steel, torsoYaw);
+    for (let ring = 0; ring < 2; ring++) addEllipRot(torsoBuf, .1, 0, shoulder + 1.1 + ring * .52,
+      1.98 - ring * .14, 2.33 - ring * .15, .19, ring ? trim : plate, torsoYaw);
     addBoneRot(torsoBuf, 0, 0, shoulder + .9, .2, 0, head - 2.6, 1.5, 1.5, skin, torsoYaw);
 
     // Open sallet, swept hair and a small, angular human face with a clear jaw and brow.
@@ -403,16 +479,29 @@ export function buildHeroKnight3D(
       addBoneRot(torsoBuf, 2.6, side * .6, head + 1.35, 2.6, side * 1.95, head + 1.15, .2, .2, hair, torsoYaw);
       addBoneRot(torsoBuf, -.4, side * 2.4, head + 2.8, .2, side * 2.8, head - .8, .55, .35, plate, torsoYaw);
       addTriRot(torsoBuf, -.3, side * 2.55, head - .2, .9, side * 2.4, head - 1.3, -.6, side * 2.7, head - 2.1, steel, torsoYaw);
+      // Slim cheekbone highlights, visible ears and dark pupils leave the face
+      // human at close range without enlarging the adult head or its eyes.
+      addEllipRot(torsoBuf, .82, side * 2.23, head - .1, .55, .3, .8, skin, torsoYaw);
+      addBoneRot(torsoBuf, 2.93, side * 1.45, head + .12, 2.75, side * 1.9, head - .55, .18, .15, skinLight, torsoYaw);
+      addEllipRot(torsoBuf, 3.07, side * 1.32, head + .67, .15, .2, .16, inset, torsoYaw);
+      addBoneRot(torsoBuf, -.1, side * 2.15, head + 2.45, 1.18, side * 1.75, head + 2.05, .25, .12, hair, torsoYaw);
+      addEllipRot(torsoBuf, -.32, side * 2.88, head + 1.35, .2, .18, .2, gold, torsoYaw);
     }
+    addBoneRot(torsoBuf, 3.08, -.64, head - 1.25, 3.08, .64, head - 1.25, .13, .13, hair, torsoYaw);
+    addBoneRot(torsoBuf, 3.12, -.55, head - 1.52, 3.12, .55, head - 1.52, .12, .12, skinLight, torsoYaw);
     addEllipRot(torsoBuf, -.75, 0, head + 2.4, 2.55, 2.75, 1.5, plate, torsoYaw);
     addBoneRot(torsoBuf, 1.65, -2.35, head + 2.35, 1.65, 2.35, head + 2.35, .27, .27, trim, torsoYaw);
     addBoneRot(torsoBuf, -1.4, 0, head + 3.5, -4.6, 0, head + 3, .65, .35, capeBright, torsoYaw);
     addBoneRot(torsoBuf, -1.5, .2, head + 1.5, -3.1, Math.sin(elapsed * 4) * .55, head - 1, .85, .25, hair, torsoYaw);
+    for (const side of [-1, 1]) addBoneRot(torsoBuf, -1.5, side * 1.5, head + 3.5,
+      .3, side * 1.85, head + 3.65, .14, .14, trim, torsoYaw);
 
     // An open left elbow and a slender kite shield do not cover the torso's waistline.
     const armSwing = walking ? -Math.sin(gaitPhase) * activity * 2.8 : Math.sin(gaitPhase * 2 - .7) * activity * .35;
     addBoneRot(torsoBuf, 0, -5.9, shoulder - 1.2, 1.6 + armSwing, -7.4, shoulder - 6.2, 1.75, 1.3, links, torsoYaw);
     addBoneRot(torsoBuf, 1.6 + armSwing, -7.4, shoulder - 6.2, 4 + armSwing, -7.2, shoulder - 8.5, 1.45, 1.1, plate, torsoYaw);
+    addEllipRot(torsoBuf, 1.6 + armSwing, -7.4, shoulder - 6.2, 1.55, 1.5, 1.25, steel, torsoYaw);
+    addEllipRot(torsoBuf, 4 + armSwing, -7.2, shoulder - 8.5, 1.2, 1.2, 1.12, links, torsoYaw);
     const shieldX = 4.4 + armSwing;
     const shieldY = -8.1;
     const shieldZ = shoulder - 7.8;
@@ -421,6 +510,15 @@ export function buildHeroKnight3D(
     addBoxRot(torsoBuf, shieldX + .9, shieldY, shieldZ + 1, .25, 2.55, 3.55, capeBright, torsoYaw, 0, 0, 0, .16);
     addBoneRot(torsoBuf, shieldX + 1.2, shieldY, shieldZ + 4.4, shieldX + 1.2, shieldY, shieldZ - 5.1, .28, .28, gold, torsoYaw);
     addBoneRot(torsoBuf, shieldX + 1.2, shieldY - 2.3, shieldZ + 1.2, shieldX + 1.2, shieldY + 2.3, shieldZ + 1.2, .28, .28, gold, torsoYaw);
+    for (const side of [-1, 1]) {
+      addBoneRot(torsoBuf, shieldX + 1.35, shieldY + side * 2.66, shieldZ + 4.25,
+        shieldX + 1.35, shieldY + side * 2.66, shieldZ - 2.8, .13, .13, trim, torsoYaw);
+      addBoneRot(torsoBuf, shieldX + 1.18, shieldY + side * 2.66, shieldZ - 2.8,
+        shieldX + 1.18, shieldY, shieldZ - 6.7, .14, .14, trim, torsoYaw);
+      for (const z of [-2.2, 3.8]) addEllipRot(torsoBuf, shieldX + 1.52, shieldY + side * 2.25, shieldZ + z,
+        .18, .2, .2, gold, torsoYaw);
+    }
+    addEllipRot(torsoBuf, shieldX + 1.45, shieldY, shieldZ + 1.2, .4, .7, .85, trim, torsoYaw);
 
     // A tapered longsword sweeps through the attack, with an actual fine point.
     const attack = clamp(slashProgress, 0, 1);
@@ -431,6 +529,12 @@ export function buildHeroKnight3D(
     const hand = [4.1 + Math.cos(angle) * 3 + armCounter, 5.8 + Math.sin(angle) * 3, shoulder - 8.2 + handRaise];
     addBoneRot(torsoBuf, 0, 5.9, shoulder - 1.2, ...elbow, 1.75, 1.3, links, torsoYaw);
     addBoneRot(torsoBuf, ...elbow, ...hand, 1.45, 1.1, plate, torsoYaw);
+    addEllipRot(torsoBuf, ...elbow, 1.5, 1.45, 1.2, steel, torsoYaw);
+    addEllipRot(torsoBuf, ...hand, 1.15, 1.12, 1.06, links, torsoYaw);
+    for (const t of [.38, .72]) {
+      const wrist = hand.map((v, i) => lerp(elbow[i], v, t));
+      addBoxRot(torsoBuf, ...wrist, 1.1, 1.18, .2, trim, torsoYaw, 0, 0, 0, angle * .25);
+    }
     const dx = Math.cos(angle + .55), dy = Math.sin(angle + .55);
     const bladeLift = poseAt(attack, [[0, 7.8], [.2, 13.8], [.57, -2.5], [.76, -3.5], [1, 7.8]]);
     const tip = [hand[0] + dx * 23.6, hand[1] + dy * 23.6, hand[2] + bladeLift];
