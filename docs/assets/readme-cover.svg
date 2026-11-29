@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="360" viewBox="0 0 1280 360" role="img" aria-labelledby="title desc">
+  <title id="title">GLYPHBOUND: Ashen Vow</title>
+  <desc id="desc">Декоративная обложка: золотой меч и рунический круг над тёмным пейзажем из символов.</desc>
+  <defs>
+    <linearGradient id="sky" x2="1" y2="1">
+      <stop stop-color="#0a1119"/>
+      <stop offset="1" stop-color="#17272a"/>
+    </linearGradient>
+    <radialGradient id="halo">
+      <stop stop-color="#bba471" stop-opacity=".13"/>
+      <stop offset="1" stop-color="#bba471" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="steel" x2="1" y2="0">
+      <stop stop-color="#bba471"/>
+      <stop offset=".5" stop-color="#f1e8ce"/>
+      <stop offset="1" stop-color="#aa8a53"/>
+    </linearGradient>
+    <pattern id="field" width="100" height="36" patternUnits="userSpaceOnUse">
+      <text x="0" y="14" fill="#739389" opacity=".12" font-family="monospace" font-size="12">: . / · +</text>
+      <text x="12" y="32" fill="#739389" opacity=".09" font-family="monospace" font-size="12">· | : . /</text>
+    </pattern>
+  </defs>
+  <rect width="1280" height="360" rx="12" fill="url(#sky)"/>
+  <rect x="1" y="1" width="1278" height="358" rx="12" fill="none" stroke="#698077" stroke-opacity=".25"/>
+  <circle cx="1005" cy="165" r="220" fill="url(#halo)"/>
+  <path d="M0 305 100 260 165 286 252 236 326 285 420 252 496 287 584 233 678 286 771 240 850 272 938 219 1044 274 1132 228 1280 277V360H0Z" fill="#203634" opacity=".38"/>
+  <path d="M0 320 145 296 280 324 432 294 570 327 742 300 870 325 1045 292 1140 316 1280 297V360H0Z" fill="#0b171b"/>
+  <rect y="252" width="1280" height="108" fill="url(#field)"/>
+  <g fill="#9bb1a1" opacity=".35" font-family="monospace" font-size="16">
+    <text x="720" y="72">·</text><text x="829" y="39">+</text><text x="1173" y="66">·</text>
+    <text x="1231" y="146">:</text><text x="789" y="221">·</text><text x="1115" y="312">+</text>
+  </g>
+  <g transform="translate(1010 168)" fill="none" stroke="#c4ae7c">
+    <circle r="109" opacity=".25"/>
+    <circle r="96" opacity=".35" stroke-dasharray="1 12"/>
+    <path d="M0-119V-104M0 104V119M-119 0H-104M104 0H119" opacity=".55"/>
+    <path d="m0-126 5 7-5 7-5-7Zm0 238 5 7-5 7-5-7ZM-126 0l7-5 7 5-7 5Zm238 0 7-5 7 5-7 5Z" opacity=".65"/>
+    <path d="m-75 56 43-82 32 36 23-23 53 69" opacity=".3"/>
+  </g>
+  <g transform="translate(1010 168)">
+    <path d="m0-85 10 24-4 95-6 20-6-20-4-95Z" fill="url(#steel)"/>
+    <path d="M0-74V41" stroke="#fff8e2" stroke-opacity=".45"/>
+    <path d="m-35 33 13-8h44l13 8-2 5-16-4h-34l-16 4Z" fill="#c5a976"/>
+    <path d="M-5 35H5L4 72H-4Z" fill="#80765c"/>
+    <path d="M-4 44H4M-4 53H4M-4 62H4" stroke="#d5bd86" stroke-width="2"/>
+    <path d="m0 70 8 9-8 9-8-9Z" fill="#c5a976"/>
+  </g>
+  <text x="78" y="85" fill="#b8a37b" font-family="Arial, sans-serif" font-size="13" letter-spacing="5">A WORLD WOVEN FROM GLYPHS</text>
+  <text x="72" y="168" fill="#eee8d9" font-family="Georgia, 'Times New Roman', serif" font-size="73" letter-spacing="6">GLYPHBOUND</text>
+  <text x="79" y="211" fill="#d3b882" font-family="Georgia, 'Times New Roman', serif" font-size="24" letter-spacing="9">ASHEN VOW</text>
+  <path d="M80 241H158" stroke="#bba471" stroke-opacity=".65"/>
+  <path d="m168 237 4 4-4 4-4-4Z" fill="#bba471" opacity=".8"/>
+  <path d="M178 241H256" stroke="#bba471" stroke-opacity=".3"/>
+  <text x="79" y="284" fill="#a5b5ae" font-family="Arial, sans-serif" font-size="18" letter-spacing="1">СИМВОЛЬНАЯ ARPG · ИССЛЕДОВАНИЕ · КООПЕРАТИВ</text>
+</svg>
